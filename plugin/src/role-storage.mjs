@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { copyFile, cp, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -39,7 +39,48 @@ export async function readActiveRoleId(directory) {
   }
 }
 
-export async function withRoleStorageLock(work) {
+export function defaultIsProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+async function recoverStaleLock(isProcessAlive, staleEmptyMs) {
+  let stats, content;
+  try {
+    stats = await lstat(lockPath);
+    if (!stats.isFile()) return;
+    content = await readFile(lockPath, 'utf8');
+  } catch (error) {
+    if (['ENOENT', 'EPERM', 'EACCES'].includes(error.code)) return;
+    throw error;
+  }
+  let stale;
+  try {
+    const lock = JSON.parse(content);
+    stale = lock != null && Object.hasOwn(lock, 'pid') && lock.pid !== process.pid && !isProcessAlive(lock.pid);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    stale = Date.now() - stats.mtimeMs >= staleEmptyMs;
+  }
+  if (!stale) return;
+  const quarantine = lockPath + '.stale.' + randomUUID();
+  try {
+    // A contender may already have replaced the lock since we inspected it.
+    const current = lstatSync(lockPath);
+    if (stats.dev !== current.dev || stats.ino !== current.ino ||
+        stats.size !== current.size || stats.mtimeMs !== current.mtimeMs) return;
+    renameSync(lockPath, quarantine);
+    await rm(quarantine, { force: true });
+  } catch { /* A concurrent contender or filesystem restriction can prevent recovery. */ }
+}
+
+export async function withRoleStorageLock(work, { isProcessAlive = defaultIsProcessAlive, staleEmptyMs = 5_000 } = {}) {
   await mkdir(dataDirectory, { recursive: true });
   let handle;
   for (let attempt = 0; attempt < 400; attempt++) {
@@ -47,6 +88,7 @@ export async function withRoleStorageLock(work) {
     catch (error) {
       // Windows can report an existing/open lock as EPERM or EACCES.
       if (!['EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+      if (attempt >= 2) await recoverStaleLock(isProcessAlive, staleEmptyMs);
       await delay(25);
     }
   }

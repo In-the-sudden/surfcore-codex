@@ -23,6 +23,17 @@ test('panel serves browser assets and rejects unauthenticated or cross-origin ch
       assert.equal(response.status, 200, path);
       assert.ok((await response.text()).length > 100);
     }
+    for (const path of ['/avatar.jpg', '/favicon.ico']) {
+      const response = await fetch(url.origin + path);
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get('content-type'), 'image/jpeg');
+      assert.equal(response.headers.get('content-security-policy'), "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' https://p.qpic.cn; media-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+      assert.ok((await response.arrayBuffer()).byteLength > 0);
+    }
+    assert.equal((await fetch(url.origin + '/api/snowluma/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+    const stopped = await fetch(url.origin + '/api/snowluma/stop', { method: 'POST', headers, body: '{}' });
+    assert.equal(stopped.status, 200);
+    assert.deepEqual(await stopped.json(), { stopped: true, managed: false, message: '本控制台未持有正在运行的 SnowLuma 进程（外部启动的服务不受影响）。' });
     const panelScript = await (await fetch(url.origin + '/panel.js')).text();
     assert.match(panelScript, /memoryCapacityState\.active > memoryCapacityState\.maxRecords/);
     assert.match(panelScript, /整理记忆容量（当前未超出上限）/);

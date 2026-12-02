@@ -1,4 +1,3 @@
-import { voiceRoot as VOICE_ROOT } from './local-installation.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -7,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { localSongSource, probeSongDuration, runSongCommand } from './qq-song-learn.mjs';
 import { runSongModelJob } from './qq-song-model-queue.mjs';
 import { selectSongSegment } from './qq-song-chorus.mjs';
+import { ffmpegBinary, getVoiceRoot } from './local-installation.mjs';
 
 const HELPER = fileURLToPath(new URL('./qq-song-timing-audio.py', import.meta.url));
 const SCAN_SECONDS = 100;
@@ -46,8 +46,8 @@ async function analyzeOpening({ clipPath, workDir, voiceRoot, signal }) {
   return { ...report, analysisVersion: report.method };
 }
 
-export function createSongTimingDetector({ voiceRoot = VOICE_ROOT,
-  ffmpeg = process.env.SURFCORE_FFMPEG || 'ffmpeg',
+export function createSongTimingDetector({ voiceRoot = getVoiceRoot(),
+  ffmpeg = ffmpegBinary(),
   analyze = analyzeOpening,
 } = {}) {
   return async function detect({ sourcePath, duration }, { signal } = {}) {

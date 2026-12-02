@@ -1,3 +1,4 @@
+import './isolated-installation.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -6,8 +7,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { videoFrames } from '../plugin/src/video-frames.mjs';
 import { parseMediaSegments, resolveMessageMedia } from '../plugin/src/qq-media.mjs';
+import { ffmpegBinary } from '../plugin/src/local-installation.mjs';
 
-const ffmpeg = process.env.SURFCORE_TEST_FFMPEG || process.env.SURFCORE_FFMPEG || 'ffmpeg';
+const ffmpeg = process.env.SURFCORE_TEST_FFMPEG || ffmpegBinary();
 let available = true;
 try { execFileSync(ffmpeg, ['-version'], { stdio: 'ignore', windowsHide: true }); } catch { available = false; }
 

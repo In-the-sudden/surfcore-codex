@@ -1,10 +1,9 @@
-import { voiceRoot as voiceDirectory } from './local-installation.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hasSongVersion, matchesSongArtist, resolveSong, sectionKey } from './qq-song.mjs';
 import { selectSongSegment } from './qq-song-chorus.mjs';
-
+import { getVoiceRoot } from './local-installation.mjs';
 const formats = new Set(['ogg', 'mp3', 'wav', 'flac', 'm4a', 'opus', 'aac']);
 
 function requestedPortion(section) {
@@ -69,7 +68,7 @@ function recordingCredit(recording, songLabel, portion) {
 export async function prepareSongReply(request, {
   roleId = 'zhiwei',
   signal,
-  voiceRoot = voiceDirectory,
+  voiceRoot = getVoiceRoot(),
   resolvePrepared = resolveSong,
   discover = async (...args) => (await import('./qq-song-source.mjs')).discoverSongAcrossSources(...args),
   acquireQQMusic,

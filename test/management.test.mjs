@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, appendFile, readFile } from 'node:fs/promises';
+import { mkdtemp, appendFile, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,9 +59,17 @@ test('persona edits reject stale versions; snapshots restore persona without del
   await store.listCharacters();
   const initial = await store.characterDetails('lin');
   const snapshot = await store.snapshotCharacter('lin');
+  const snapshotPath = join(process.env.SURFCORE_DATA_DIR, 'characters', 'lin', 'snapshots', snapshot.id + '.json');
+  const saved = JSON.parse(await readFile(snapshotPath, 'utf8'));
+  assert.deepEqual(saved, { ...snapshot, persona: initial.persona });
   await store.updatePersona('lin', '# Changed\nNew personality', initial.revision);
   await assert.rejects(store.updatePersona('lin', '# Stale', initial.revision), /已更改/);
   await store.addMemory('lin', 'shared', { note: 'after snapshot' });
+  const restored = await store.restoreCharacter('lin', snapshot.id);
+  assert.equal(restored.persona, initial.persona);
+  assert.equal((await store.readMemory('lin', 'shared'))[0].note, 'after snapshot');
+  await writeFile(snapshotPath, JSON.stringify({ ...saved, journals: { 'shared.jsonl': '' } }));
+  await store.updatePersona('lin', '# Changed again', restored.revision);
   await store.restoreCharacter('lin', snapshot.id);
   assert.equal((await store.characterDetails('lin')).persona, initial.persona);
   assert.equal((await store.readMemory('lin', 'shared'))[0].note, 'after snapshot');
@@ -69,6 +77,39 @@ test('persona edits reject stale versions; snapshots restore persona without del
   await store.createCharacter('new-role', '# New role');
   await store.activateCharacter('new-role');
   assert.equal((await store.activeCharacter()).id, 'new-role');
+});
+
+test('snapshot retention keeps the latest 20 automatic snapshots and every manual snapshot', async (t) => {
+  const id = 'snapshot-retention';
+  await store.createCharacter(id, '# Snapshot retention');
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-01-01T00:00:00Z') });
+  const manual = [await store.snapshotCharacter(id)];
+  const automatic = [];
+  for (let i = 0; i < 23; i++) {
+    t.mock.timers.tick(1_000);
+    automatic.push(await store.snapshotCharacter(id, '编辑前'));
+    if (i === 10) manual.push(await store.snapshotCharacter(id));
+  }
+  manual.push(await store.snapshotCharacter(id));
+  const { snapshots } = await store.characterDetails(id);
+  assert.deepEqual(snapshots.filter(({ label }) => label !== '手动存档'), automatic.slice(-20).reverse());
+  assert.deepEqual(new Set(snapshots.filter(({ label }) => label === '手动存档').map(({ id }) => id)),
+    new Set(manual.map(({ id }) => id)));
+});
+
+test('snapshot pruning preserves malformed files and keeps the newest save when timestamps tie', async (t) => {
+  const id = 'snapshot-ties';
+  await store.createCharacter(id, '# Snapshot ties');
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-01-01T00:00:00Z') });
+  await store.snapshotCharacter(id);
+  const dir = join(process.env.SURFCORE_DATA_DIR, 'characters', id, 'snapshots');
+  const malformed = join(dir, '00000000-0000-0000-0000-000000000000.json');
+  await writeFile(malformed, '{');
+  const automatic = [];
+  for (let i = 0; i < 21; i++) automatic.push(await store.snapshotCharacter(id, '编辑前'));
+  const { snapshots } = await store.characterDetails(id);
+  assert.deepEqual(snapshots.filter(({ label }) => label === '编辑前'), automatic.slice(-20).reverse());
+  assert.equal(await readFile(malformed, 'utf8'), '{');
 });
 
 test('account percentage guard blocks either quota window and rejects unavailable quota when enabled', async () => {

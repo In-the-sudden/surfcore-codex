@@ -3,7 +3,7 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdtemp, open, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-const QQ_MUSIC_CONVERTER = process.env.SURFCORE_QQ_MUSIC_CONVERTER;
+import { ffmpegBinary, qqMusicConverter } from './local-installation.mjs';
 const MAX_AUDIO_BYTES = 256 * 1024 * 1024;
 const AUDIO_DEMUXERS = new Map([
   ['.ogg', 'ogg'],
@@ -53,7 +53,6 @@ async function createStaging(workDirectory) {
 }
 
 async function convertMgg(file, { workDirectory, signal, um }) {
-  if (!um) throw new Error('请配置 QQ 音乐转换程序或手动导入可播放音频。');
   const staging = await createStaging(workDirectory);
   await runChecked(um, ['-i', file, '-o', staging], {
     cwd: staging, signal,
@@ -133,8 +132,8 @@ export async function convertQQMusicDownload({
   path,
   workDirectory,
   signal,
-  um = QQ_MUSIC_CONVERTER,
-  ffmpeg = process.env.SURFCORE_FFMPEG || 'ffmpeg',
+  um = qqMusicConverter(),
+  ffmpeg = ffmpegBinary(),
 } = {}) {
   signal?.throwIfAborted();
   const source = await localAudioPath(path);

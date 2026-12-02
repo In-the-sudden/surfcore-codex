@@ -1,4 +1,3 @@
-import { voiceRoot as VOICE_ROOT } from './local-installation.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
@@ -9,9 +8,9 @@ import { convertQQMusicDownload } from './qq-music-convert.mjs';
 import { findQQMusicDownload, snapshotQQMusicDownloads, waitForQQMusicDownload } from './qq-music-download.mjs';
 import { hasSongVersion, importSongRecording, matchesSongArtist, resolveSong } from './qq-song.mjs';
 import { probeSongDuration } from './qq-song-learn.mjs';
+import { getVoiceRoot, qqMusicExecutable } from './local-installation.mjs';
 
 const run = promisify(execFile);
-const QQ_MUSIC = process.env.SURFCORE_QQ_MUSIC_EXE;
 const DESKTOP_SOURCE = fileURLToPath(new URL('./qq-music-desktop.cs', import.meta.url));
 let active = false;
 
@@ -64,7 +63,7 @@ async function downloadWithDesktop({ title, artist }, { workspace, signal, avoid
 }
 
 export function createQQMusicSource({
-  voiceRoot = VOICE_ROOT,
+  voiceRoot = getVoiceRoot(),
   downloadDirectory = join(voiceRoot, 'qqmusic'),
   startDownload = downloadWithDesktop,
   desktopAvailable = async () => true,
@@ -173,7 +172,10 @@ export function createQQMusicSource({
 }
 
 const acquire = createQQMusicSource({
-  desktopAvailable: async () => process.platform === 'win32' && Boolean(QQ_MUSIC) && await access(QQ_MUSIC).then(() => true, () => false),
+  desktopAvailable: async () => {
+    const executable = qqMusicExecutable();
+    return process.platform === 'win32' && Boolean(executable) && await access(executable).then(() => true, () => false);
+  },
 });
 export async function acquireQQMusic(request, options) {
   if (process.env.SURFCORE_QQ_MUSIC === 'off') return undefined;

@@ -120,7 +120,7 @@ export function launchCodex(cwd, { plugins = false } = {}) {
   }
 
   async function initialize() {
-    await request('initialize', { clientInfo: { name: 'surfcore_codex', title: 'SurfCore for Codex', version: '0.1.8.2' } });
+    await request('initialize', { clientInfo: { name: 'surfcore_codex', title: 'SurfCore for Codex', version: '0.1.9' } });
     send({ method: 'initialized', params: {} });
   }
 

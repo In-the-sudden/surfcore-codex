@@ -1,4 +1,3 @@
-import { voiceRoot as VOICE_ROOT } from './local-installation.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -7,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { normalizeWav } from './voice-wav.mjs';
 import { MAX_OPENING_SECONDS } from './qq-song-chorus.mjs';
 import { runSongModelJob } from './qq-song-model-queue.mjs';
+import { ffmpegBinary, getVoiceRoot } from './local-installation.mjs';
 
 const AUDIO_HELPER = fileURLToPath(new URL('./qq-song-learn-audio.py', import.meta.url));
 const SOURCE_EXTENSIONS = new Set(['.wav', '.flac', '.mp3', '.m4a', '.ogg', '.opus', '.aac']);
@@ -19,10 +19,6 @@ const QQ_RATE = 16000;
 const FFMPEG_BASE = ['-nostdin', '-hide_banner'];
 const LOCAL_AUDIO = ['-format_whitelist', 'wav,flac,mp3,mov,ogg,aac', '-protocol_whitelist', 'file,pipe'];
 const CACHE_VERSION = 'zhiwei-a-demucs-kara2-v1';
-
-function defaultFfmpeg() {
-  return process.env.SURFCORE_FFMPEG || 'ffmpeg';
-}
 
 async function inPhase(phase, signal, operation) {
   signal?.throwIfAborted();
@@ -93,7 +89,7 @@ async function localSource(sourcePath, signal) {
   });
 }
 
-export async function probeSongDuration(sourcePath, { signal, ffmpeg = defaultFfmpeg() } = {}) {
+export async function probeSongDuration(sourcePath, { signal, ffmpeg = ffmpegBinary() } = {}) {
   const source = await localSource(sourcePath, signal);
   return inPhase('probe', signal, async () => {
     const { stderr } = await runCommand(ffmpeg, [
@@ -225,7 +221,7 @@ async function readResult(path, expectedSeconds, signal) {
   return { audio, durationSeconds };
 }
 
-export function createSongLearner({ voiceRoot = VOICE_ROOT, ffmpeg = defaultFfmpeg(), render = convertClip } = {}) {
+export function createSongLearner({ voiceRoot = getVoiceRoot(), ffmpeg = ffmpegBinary(), render = convertClip } = {}) {
   let pending = Promise.resolve();
   return async ({ sourcePath, start, end }, { signal } = {}) => {
     signal?.throwIfAborted();

@@ -1,4 +1,3 @@
-import { voiceRoot } from './local-installation.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
@@ -7,9 +6,9 @@ import { promisify } from 'node:util';
 import { normalizeWav } from './voice-wav.mjs';
 import { selectSongSegment } from './qq-song-chorus.mjs';
 import { SONG_DOWNLOAD_CACHE } from './voice-cache.mjs';
+import { ffmpegBinary, getVoiceRoot } from './local-installation.mjs';
 
 const run = promisify(execFile);
-const DEFAULT_CATALOG = join(voiceRoot, 'qq-songs.json');
 const MAX_INDEX_BYTES = 256 * 1024;
 const MAX_CLIP_SECONDS = 30;
 const SEARCH_LIMIT = 8;
@@ -134,7 +133,7 @@ async function importedRecordings(library, title, artist, signal) {
   return records.flat().filter((entry) => key(entry.title) === key(title) && (!artist || key(entry.artist) === key(artist)));
 }
 
-export async function importSongRecording(input, { root = dirname(DEFAULT_CATALOG), ffmpeg, signal, keepExisting = false, automatic = false } = {}) {
+export async function importSongRecording(input, { root = getVoiceRoot(), ffmpeg, signal, keepExisting = false, automatic = false } = {}) {
   signal?.throwIfAborted();
   const title = field(input?.title, 100);
   const artist = field(input?.artist, 100);
@@ -261,9 +260,9 @@ async function searchSongs(title, artist, { fetchImpl, signal }) {
 
 export async function resolveSong(request = {}, {
   signal,
-  catalogPath = process.env.SURFCORE_QQ_SONG_CATALOG || DEFAULT_CATALOG,
-  importRoot = dirname(DEFAULT_CATALOG),
-  ffmpeg = process.env.SURFCORE_FFMPEG || 'ffmpeg',
+  catalogPath = process.env.SURFCORE_QQ_SONG_CATALOG || join(getVoiceRoot(), 'qq-songs.json'),
+  importRoot = getVoiceRoot(),
+  ffmpeg = ffmpegBinary(),
   fetchImpl = fetch,
   lookupOnline = true,
   preferFemale = false,

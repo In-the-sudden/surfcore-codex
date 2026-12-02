@@ -22,6 +22,8 @@ import { join } from 'node:path';
 import { voiceCache } from './voice-cache.mjs';
 
 const ASSETS = new Map([
+  ['/avatar.jpg', ['avatar.jpg', 'image/jpeg']],
+  ['/favicon.ico', ['avatar.jpg', 'image/jpeg']],
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/panel.css', ['panel.css', 'text/css; charset=utf-8']],
   ['/memory-graph.css', ['memory-graph.css', 'text/css; charset=utf-8']],
@@ -35,7 +37,7 @@ function reply(res, status, body, type) {
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src https://p.qpic.cn; media-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' https://p.qpic.cn; media-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
   });
   res.end(body);
 }
@@ -178,6 +180,7 @@ export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT
       const data = await body(req, limit);
       switch (path) {
         case '/api/snowluma/start': return json(res, 200, await snowluma.start());
+        case '/api/snowluma/stop': return json(res, 200, await snowluma.stop());
         case '/api/storage/choose': return json(res, 200, await chooseStorageFolder());
         case '/api/storage/move':
           if ((await qq.status()).state !== 'stopped') throw new Error('请先停止本控制台管理的 QQ 桥接。');
@@ -313,6 +316,7 @@ export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT
   return { url: origin + '/#access=' + key, close: async () => {
     clearInterval(cacheTimer);
     await qq.stop();
+    await snowluma.stop();
     await Promise.all(['local', 'cloud', 'breeze'].map(stopPack));
     await new Promise((resolve) => server.close(resolve));
   } };

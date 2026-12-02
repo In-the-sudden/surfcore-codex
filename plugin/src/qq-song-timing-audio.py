@@ -261,9 +261,12 @@ def main():
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--work-directory", required=True, type=Path)
     parser.add_argument("--voice-root", required=True, type=Path)
-    parser.add_argument("--whisper-cli", type=Path, default=os.environ.get("SURFCORE_WHISPER_CLI"))
-    parser.add_argument("--whisper-model", type=Path, default=os.environ.get("SURFCORE_WHISPER_MODEL"))
+    parser.add_argument("--whisper-cli", type=Path)
+    parser.add_argument("--whisper-model", type=Path)
     args = parser.parse_args()
+    asr_root = Path(os.environ.get("SURFCORE_ASR_ROOT") or args.voice_root / "whisper").resolve()
+    whisper_cli = args.whisper_cli or Path(os.environ.get("SURFCORE_WHISPER_CLI") or asr_root / "bin" / "Release" / "whisper-cli.exe")
+    whisper_model = args.whisper_model or Path(os.environ.get("SURFCORE_WHISPER_MODEL") or asr_root / "ggml-base.bin")
     started = time.perf_counter()
     report = {"method": METHOD, "status": "unavailable"}
     fallback = []
@@ -284,9 +287,7 @@ def main():
         onset = intervals[0][0]
         if onset > duration - 20:
             raise TimingUnavailable("The bounded analysis window does not include a complete opening phrase")
-        whisper_root = root / 'whisper'
-        cli = local_file(args.whisper_cli or whisper_root / 'bin' / 'Release' / 'whisper-cli.exe')
-        model = local_file(args.whisper_model or whisper_root / 'ggml-base.bin')
+        cli, model = local_file(whisper_cli), local_file(whisper_model)
         if "base" not in model.name.lower():
             raise TimingUnavailable("This timestamp implementation expects the local Whisper base model")
         segments, language, asr_offset = recognize(vocals, rate, onset, cli, model, work_directory)

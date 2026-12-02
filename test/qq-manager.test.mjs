@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setImmediate, setTimeout } from 'node:timers/promises';
 
 const dir = await mkdtemp(join(tmpdir(), 'surfcore-qq-test-'));
 process.env.SURFCORE_DATA_DIR = dir;
@@ -10,6 +11,7 @@ let unreadFileId = 0;
 const unreadStateFile = () => join(dir, 'social-unread-' + (++unreadFileId) + '.jsonl');
 const { createQQManager, snowTokens } = await import('../plugin/src/qq-manager.mjs');
 const { createMessageHandler, sampleEvent } = await import('../plugin/src/bridge.mjs');
+const bridgeConfig = { owner: '10002', selfId: '10001', admins: [], groups: ['10004'], wsUrl: 'ws://127.0.0.1:3001', httpUrl: 'http://127.0.0.1:3000' };
 
 test('SnowLuma credentials require matching bot and endpoints', async () => {
   const root = await mkdtemp(join(tmpdir(), 'snow-config-test-'));
@@ -75,6 +77,79 @@ test('QQ settings validate, persist without tokens, and control only the managed
     const saved = await readFile(join(dir, 'qq-settings.json'), 'utf8');
     assert.doesNotMatch(saved, /private-ws|private-http/);
   } finally { await manager.stop(); }
+});
+
+test('QQ bridge clears group authorization on disconnect and reconnects with fresh SnowLuma tokens', { timeout: 5_000 }, async (t) => {
+  let tokenLoads = 0;
+  const { promise: disconnect, resolve: closeConnection } = Promise.withResolvers();
+  const { promise: reconnected, resolve: notifyReconnect } = Promise.withResolvers();
+  const tokens = [];
+  const manager = createQQManager({
+    reconnectDelaysMs: [200],
+    loadTokens: async () => ({ wsToken: 'ws-' + ++tokenLoads, httpToken: 'http-' + tokenLoads }),
+    runner: async ({ onEvent, signal, wsToken, httpToken }) => {
+      tokens.push([wsToken, httpToken]);
+      onEvent({ type: 'connected' });
+      if (tokens.length === 1) {
+        onEvent({ type: 'group-authorization', authorized: true });
+        await disconnect;
+        return;
+      }
+      notifyReconnect();
+      await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    },
+  });
+  t.after(async () => { closeConnection(); await manager.stop(); });
+  await manager.save(bridgeConfig);
+  await manager.start({ mode: 'send', useSnowTokens: true });
+  assert.equal((await manager.status()).groupAuthorized, true);
+  closeConnection();
+  await setImmediate();
+  const retrying = await manager.status();
+  assert.equal(retrying.state, 'reconnecting');
+  assert.equal(retrying.groupAuthorized, false);
+  assert.equal(retrying.mode, 'send');
+  await reconnected;
+  const connected = await manager.status();
+  assert.equal(connected.state, 'connected');
+  assert.equal(connected.groupAuthorized, false);
+  assert.deepEqual(tokens, [['ws-1', 'http-1'], ['ws-2', 'http-2']]);
+});
+
+test('stopping while reconnecting cancels the pending retry immediately', { timeout: 2_000 }, async (t) => {
+  let calls = 0;
+  const manager = createQQManager({
+    reconnectDelaysMs: [30_000],
+    runner: async () => { calls++; throw new Error('test disconnect'); },
+  });
+  t.after(() => manager.stop());
+  await manager.save(bridgeConfig);
+  await manager.start({ mode: 'preview' });
+  const retrying = await manager.status();
+  assert.equal(retrying.state, 'reconnecting');
+  assert.ok(retrying.log.some(({ message }) => /test disconnect/.test(message) && message.includes('30')));
+  const stopped = await manager.stop();
+  assert.equal(stopped.state, 'stopped');
+  assert.equal(stopped.mode, null);
+  assert.equal(stopped.paused, false);
+  assert.equal(stopped.groupAuthorized, false);
+  assert.equal(calls, 1);
+});
+
+test('a fatal login mismatch stops the QQ bridge without retrying', { timeout: 2_000 }, async (t) => {
+  let calls = 0;
+  const manager = createQQManager({
+    reconnectDelaysMs: [1],
+    runner: async () => { calls++; throw new Error('登录账号和配置的机器人 QQ 不一致'); },
+  });
+  t.after(() => manager.stop());
+  await manager.save(bridgeConfig);
+  await manager.start({ mode: 'preview' });
+  await setTimeout(15);
+  const stopped = await manager.status();
+  assert.equal(stopped.state, 'stopped');
+  assert.ok(stopped.log.some(({ message }) => message.includes('登录账号和配置的机器人 QQ 不一致')));
+  assert.equal(calls, 1);
 });
 
 test('nickname wake remains gated by session consent and group allowlist', async () => {

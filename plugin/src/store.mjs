@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFile, copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { appendFile, copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dataDirectory, readActiveRoleId, roleStorageDirectory, withRoleStorageLock } from './role-storage.mjs';
+import { dataDirectory, roleStorageDirectory, withRoleStorageLock } from './role-storage.mjs';
 import { assessMemoryPrivacy, readMemoryPrivacy, shareSummaryIsUsable, defaultSharedSummary, sourcedNickname } from './memory-privacy.mjs';
 import { memoryDay, memoryCandidateChars, dailyMemoryLimit } from './memory-daily-policy.mjs';
 
@@ -20,6 +20,7 @@ function withStorage(work) {
 const idPattern = /^[a-z][a-z0-9-]{0,39}$/;
 const scopePattern = /^(codex|shared|(?:qq|demo)-(?:group-)?[1-9][0-9]{3,14})$/;
 const DEFAULT_MEMORY_CAPACITY = 200;
+const MAX_AUTO_SNAPSHOTS = 20;
 const DEFAULT_MEMORY_TARGET = 160;
 const MEMORY_PROTECTION_DAYS = 7;
 const NARRATIVE_LEVELS = ['清晰', '较清楚', '模糊', '印象', '遗忘'];
@@ -67,7 +68,8 @@ async function loadPersona(id) {
 
 async function activeCharacter() {
   await init();
-  const id = await readActiveRoleId(dirname(current));
+  const pointer = await optionalRead(current);
+  const id = pointer ? JSON.parse(pointer.trimEnd().split('\n').at(-1)).id : 'lin';
   const persona = await loadPersona(id);
   return { id, name: persona.split(/\r?\n/)[0].replace(/^#+\s*/, ''), persona };
 }
@@ -102,6 +104,27 @@ async function activateCharacter(id) {
 }
 
 const revisionOf = (persona) => createHash('sha256').update(persona).digest('hex');
+async function readSnapshotIndex(dir, newestPath) {
+  const files = await readdir(dir, { withFileTypes: true });
+  const snapshots = [];
+  // Legacy snapshots may include large journals. Read one file at a time.
+  for (const file of files) {
+    if (!file.isFile() || !/^[a-f0-9-]{36}\.json$/.test(file.name)) continue;
+    const path = join(dir, file.name);
+    try {
+      const item = JSON.parse(await readFile(path, 'utf8'));
+      if (typeof item?.id !== 'string' || typeof item.at !== 'string') continue;
+      const { birthtimeMs } = await stat(path);
+      snapshots.push({ id: item.id, at: item.at, label: item.label, path, birthtimeMs });
+    } catch (error) {
+      // Leave unreadable JSON in place for manual recovery.
+      if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
+    }
+  }
+  return snapshots.sort((a, b) => b.at.localeCompare(a.at) || b.birthtimeMs - a.birthtimeMs ||
+    Number(b.path === newestPath) - Number(a.path === newestPath));
+}
+
 let edits = Promise.resolve();
 function serializeEdit(work) {
   const next = edits.then(work); edits = next.catch(() => {}); return next;
@@ -110,21 +133,22 @@ async function characterDetails(id) {
   const persona = await loadPersona(id);
   let snapshots = [];
   try {
-    const files = await readdir(join(roleDir(id), 'snapshots'));
-    snapshots = await Promise.all(files.filter((name) => /^[a-f0-9-]{36}\.json$/.test(name)).map(async (name) => {
-      const item = JSON.parse(await readFile(join(roleDir(id), 'snapshots', name), 'utf8'));
-      return { id: item.id, at: item.at, label: item.label };
-    }));
+    snapshots = (await readSnapshotIndex(join(roleDir(id), 'snapshots'))).map(({ id, at, label }) => ({ id, at, label }));
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return { id, persona, revision: revisionOf(persona), snapshots: snapshots.sort((a,b) => b.at.localeCompare(a.at)) };
+  return { id, persona, revision: revisionOf(persona), snapshots };
 }
 async function snapshotCharacter(id, label = '手动存档') {
   const persona = await loadPersona(id), dir = join(roleDir(id), 'snapshots');
   await mkdir(dir, { recursive: true });
-  const journals = {};
-  for (const file of (await readdir(roleDir(id))).filter((name) => name.endsWith('.jsonl'))) journals[file] = await readFile(join(roleDir(id), file), 'utf8');
-  const snapshot = { id: randomUUID(), at: new Date().toISOString(), label, persona, journals };
-  await writeFile(join(dir, snapshot.id + '.json'), JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 });
+  const snapshot = { id: randomUUID(), at: new Date().toISOString(), label, persona };
+  const path = join(dir, snapshot.id + '.json');
+  const temp = path + '.tmp';
+  try {
+    await writeFile(temp, JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 });
+    await rename(temp, path);
+  } finally { await rm(temp, { force: true }); }
+  const oldAutomatic = (await readSnapshotIndex(dir, path)).filter((item) => item.label !== '手动存档').slice(MAX_AUTO_SNAPSHOTS);
+  for (const { path } of oldAutomatic) await rm(path, { force: true });
   return { id: snapshot.id, at: snapshot.at, label };
 }
 function updatePersona(id, value, revision) {

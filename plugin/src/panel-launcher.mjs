@@ -105,7 +105,7 @@ export async function openSurfcorePanel() {
   if (await requestPanelOpen()) return { opened: true };
   const worker = fileURLToPath(new URL('./panel-worker.mjs', import.meta.url));
   const child = spawn(process.execPath, [worker], {
-    detached: true, windowsHide: true, stdio: 'ignore',
+    detached: true, windowsHide: true, stdio: 'ignore', env: { ...process.env, SURFCORE_DATA_DIR: dataDirectory },
   });
   await once(child, 'spawn');
   child.unref();

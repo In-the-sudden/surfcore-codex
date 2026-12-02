@@ -1,16 +1,15 @@
-import { voiceRoot as defaultVoiceRoot } from './local-installation.mjs';
 import { execFile } from 'node:child_process';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { asrRoot, ffmpegBinary } from './local-installation.mjs';
 
 const run = promisify(execFile);
-const defaultRoot = join(defaultVoiceRoot, 'whisper');
 
-export async function recognizeSpeech(bytes, { kind = 'audio', ffmpeg = process.env.SURFCORE_FFMPEG || 'ffmpeg',
-  cli = process.env.SURFCORE_WHISPER_CLI || join(defaultRoot, 'bin', 'Release', 'whisper-cli.exe'),
-  model = process.env.SURFCORE_WHISPER_MODEL || join(defaultRoot, 'ggml-base.bin') } = {}) {
+export async function recognizeSpeech(bytes, { kind = 'audio', ffmpeg = ffmpegBinary(),
+  cli = process.env.SURFCORE_WHISPER_CLI || join(asrRoot(), 'bin', 'Release', 'whisper-cli.exe'),
+  model = process.env.SURFCORE_WHISPER_MODEL || join(asrRoot(), 'ggml-base.bin') } = {}) {
   if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > 30 * 1024 * 1024) return { error: '音频无效或过大' };
   try { await Promise.all([access(cli), access(model)]); } catch { return { error: '本地识别器或模型不可用' }; }
   const directory = await mkdtemp(join(tmpdir(), 'surfcore-asr-'));

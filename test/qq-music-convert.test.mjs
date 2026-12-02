@@ -1,3 +1,4 @@
+import './isolated-installation.mjs';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { mkdtemp, readFile, realpath, readdir, rm, writeFile } from 'node:fs/promises';
@@ -6,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { convertQQMusicDownload as convert } from '../plugin/src/qq-music-convert.mjs';
+import { ffmpegBinary } from '../plugin/src/local-installation.mjs';
 
-const ffmpeg = process.env.SURFCORE_FFMPEG || 'ffmpeg';
+const ffmpeg = ffmpegBinary();
 
 function wav() {
   const data = Buffer.alloc(44 + 1600);

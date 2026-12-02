@@ -14,7 +14,6 @@ using System.Windows.Automation;
 
 internal static class QQMusicDesktop
 {
-    private static readonly string ClientPath = Environment.GetEnvironmentVariable("SURFCORE_QQ_MUSIC_EXE");
     private const string QualityLabel = "HQ高品质";
     private static readonly TimeSpan ScanInterval = TimeSpan.FromMilliseconds(260);
     private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
@@ -139,14 +138,18 @@ internal static class QQMusicDesktop
 
     private static Process GetClient()
     {
+        var configuredPath = Environment.GetEnvironmentVariable("SURFCORE_QQ_MUSIC_EXE");
+        if (string.IsNullOrWhiteSpace(configuredPath))
+            throw new Unavailable("请设置 SURFCORE_QQ_MUSIC_EXE。");
+        var clientPath = Path.GetFullPath(configuredPath);
         var candidates = new List<Process>();
-        foreach (var process in Process.GetProcessesByName("QQMusic"))
+        foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(clientPath)))
         {
             try
             {
                 var module = process.MainModule;
                 if (process.MainWindowHandle != IntPtr.Zero &&
-                    module != null && string.Equals(module.FileName, ClientPath, StringComparison.OrdinalIgnoreCase) &&
+                    module != null && string.Equals(module.FileName, clientPath, StringComparison.OrdinalIgnoreCase) &&
                     module.FileVersionInfo.FileVersion == "18.44.0")
                 {
                     candidates.Add(process);

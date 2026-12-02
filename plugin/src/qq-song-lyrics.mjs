@@ -1,9 +1,9 @@
-import { voiceRoot as defaultVoiceRoot } from './local-installation.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { findQQMusicDownload } from './qq-music-download.mjs';
+import { getVoiceRoot } from './local-installation.mjs';
 
 const maxLyricBytes = 256 * 1024;
 const maxAudioBytes = 256 * 1024 * 1024;
@@ -165,7 +165,7 @@ function unavailable(reason) {
 
 // start/end are clip-relative; callers with absolute source times must leave sourceStart at zero.
 export async function readSongLyrics({ sourcePath, lyricPath, title, artist, start, end, sourceStart = 0,
-  voiceRoot = defaultVoiceRoot, signal } = {}) {
+  voiceRoot = getVoiceRoot(), signal } = {}) {
   signal?.throwIfAborted();
   try {
     if (![start, end, sourceStart].every(Number.isFinite) || start < 0 || end <= start || sourceStart < 0) {

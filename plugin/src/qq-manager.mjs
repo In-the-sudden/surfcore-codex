@@ -1,11 +1,12 @@
-import { snowLumaDirectory } from './local-installation.mjs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { dataDirectory } from './store.mjs';
 import { startOneBot } from './bridge.mjs';
 import { runCodex } from './codex.mjs';
 import { createQQFaceSettings, readQQFaces } from './qq-faces.mjs';
+import { snowLumaDirectory } from './local-installation.mjs';
 
 const file = join(dataDirectory, 'qq-settings.json');
 const defaults = { owner: '', selfId: '', admins: [], groups: [], wsUrl: 'ws://127.0.0.1:3001', httpUrl: 'http://127.0.0.1:3000', imageDelayCompensation: true, social: { enabled: false, botName: '', botNames: [], keywords: [], speakerIds: [], probability: 0 } };
@@ -64,7 +65,10 @@ export async function snowTokens(config, directory = snowLumaDirectory()) {
   return { httpToken: token(snow.networks?.httpServers, config.httpUrl), wsToken: token(snow.networks?.wsServers, config.wsUrl) };
 }
 
-export function createQQManager({ runner = startOneBot, generate = runCodex, loadTokens = snowTokens } = {}) {
+const fatalConnectionError = /登录账号和配置的机器人 QQ 不一致|请设置 SURFCORE_QQ_OWNER|主人 QQ 与机器人 QQ 必须不同|SURFCORE_QQ_ADMINS|SURFCORE_QQ_GROUPS|OneBot 地址只接受本机/;
+
+export function createQQManager({ runner = startOneBot, generate = runCodex, loadTokens = snowTokens,
+  reconnectDelaysMs = [2_000, 5_000, 15_000, 30_000] } = {}) {
   let state = 'stopped', mode = null, paused = false, controller, running, starting = false, generation = 0;
   let activeHttpToken, groupAuthorized = false;
   const faceSettings = createQQFaceSettings();
@@ -97,52 +101,95 @@ export function createQQManager({ runner = startOneBot, generate = runCodex, loa
     note('连接设置已保存。');
     return status();
   }
+  function clearConnection() {
+    state = 'stopped'; mode = null; paused = false; groupAuthorized = false;
+    running = null; starting = false; controller = null; activeHttpToken = undefined;
+  }
   async function start({ mode: requested, wsToken = '', httpToken = '', useSnowTokens = false }) {
     if (running || starting) throw new Error('本控制台已启动桥接。');
     if (!['preview', 'send'].includes(requested)) throw new Error('请选择预览或发送模式。');
     if (typeof useSnowTokens !== 'boolean' || typeof wsToken !== 'string' || typeof httpToken !== 'string' || wsToken.length > 4096 || httpToken.length > 4096) throw new Error('OneBot 令牌无效。');
     starting = true;
-    controller = new AbortController();
-    const thisController = controller;
+    const thisController = new AbortController();
+    controller = thisController;
+    const { signal } = thisController;
     mode = requested; paused = false; groupAuthorized = false; state = 'connecting';
     let config;
+    async function refreshTokens() {
+      ({ wsToken, httpToken } = await loadTokens(config));
+      if (typeof wsToken !== 'string' || typeof httpToken !== 'string' || wsToken.length > 4096 || httpToken.length > 4096) throw new Error('OneBot 令牌无效。');
+    }
     try {
       config = validate(await readConfig());
-      if (useSnowTokens) ({ wsToken, httpToken } = await loadTokens(config));
-      if (typeof wsToken !== 'string' || typeof httpToken !== 'string' || wsToken.length > 4096 || httpToken.length > 4096) throw new Error('OneBot 令牌无效。');
-      if (thisController.signal.aborted) { controller = null; return status(); }
+      if (signal.aborted) return status();
+      if (useSnowTokens) await refreshTokens();
+      if (signal.aborted) return status();
     } catch (error) {
-      state = 'stopped'; mode = null; controller = null;
+      if (signal.aborted) return status();
+      clearConnection();
       throw error;
-    } finally { starting = false; }
-    note('正在连接 OneBot（' + (mode === 'preview' ? '预览' : '发送') + '）。');
+    }
+    starting = false;
+    note('正在连接 OneBot（' + (requested === 'preview' ? '预览' : '发送') + '）。');
     activeHttpToken = httpToken;
-    running = Promise.resolve().then(() => runner({ ...config, wsToken, httpToken, generate, send: mode === 'send', autonomousMedia: true, signal: thisController.signal,
-      loadReplyFaces: (roleId) => roleId === 'zhiwei' ? readQQFaces(config.selfId) : [],
-      shouldContinue: () => !paused && !thisController.signal.aborted,
-      generationToken: () => generation,
-      onEvent: (event) => {
-        if (event.type === 'connected') { state = 'connected'; note('OneBot WebSocket 已连接。'); }
-        else if (event.type === 'error') note('处理失败：' + event.message);
-        else if (event.type === 'preview') note('预览 · ' + (event.kind === 'group' ? '群' : '私聊') + '尾号 ' + event.contact.slice(-4) + '：' + event.reply);
-        else if (event.type === 'sent') note((event.format === 'record' ? 'OneBot 已接受语音' : event.format === 'face' ? 'OneBot 已接受收藏表情' : event.format === 'local-sticker' ? 'OneBot 已接受本地表情' : '已发送') +
-          ' · ' + (event.kind === 'group' ? '群' : '私聊') + '尾号 ' + event.contact.slice(-4));
-        else if (event.type === 'voiceFallback') note('语音合成不可用，改用文字：' + event.reason);
-        else if (event.type === 'voiceSynthesisIncomplete') note('明确语音请求的合成尝试未完成：' + event.reason);
-        else if (event.type === 'voiceVerified') note('OneBot 回读确认是语音条。');
-        else if (event.type === 'voiceUnverified') note('OneBot 已接受语音，暂未回读确认。');
-        else if (event.type === 'group-authorization') groupAuthorized = event.authorized === true;
-        else if (event.type === 'memory-compressed') note('模型压缩完成 · ' + (event.scope.includes('-group-') ? '群' : '私聊') + '尾号 ' + event.scope.slice(-4) + ' · ' + event.processed + ' 条来源记录');
-      },
-    })).then(() => { note('桥接已停止或连接已关闭。'); }, (error) => {
-      if (!thisController.signal.aborted) note('桥接连接失败：' + error.message);
-    }).finally(() => { state = 'stopped'; mode = null; paused = false; groupAuthorized = false; running = null; controller = null; activeHttpToken = undefined; });
+    let attempt = 0;
+    function onEvent(event) {
+      if (event.type === 'connected') { attempt = 0; state = 'connected'; note('OneBot WebSocket 已连接。'); }
+      else if (event.type === 'error') note('处理失败：' + event.message);
+      else if (event.type === 'preview') note('预览 · ' + (event.kind === 'group' ? '群' : '私聊') + '尾号 ' + event.contact.slice(-4) + '：' + event.reply);
+      else if (event.type === 'sent') note((event.format === 'record' ? 'OneBot 已接受语音' : event.format === 'face' ? 'OneBot 已接受收藏表情' : event.format === 'local-sticker' ? 'OneBot 已接受本地表情' : '已发送') +
+        ' · ' + (event.kind === 'group' ? '群' : '私聊') + '尾号 ' + event.contact.slice(-4));
+      else if (event.type === 'voiceFallback') note('语音合成不可用，改用文字：' + event.reason);
+      else if (event.type === 'voiceSynthesisIncomplete') note('明确语音请求的合成尝试未完成：' + event.reason);
+      else if (event.type === 'voiceVerified') note('OneBot 回读确认是语音条。');
+      else if (event.type === 'voiceUnverified') note('OneBot 已接受语音，暂未回读确认。');
+      else if (event.type === 'group-authorization') groupAuthorized = event.authorized === true;
+      else if (event.type === 'memory-compressed') note('模型压缩完成 · ' + (event.scope.includes('-group-') ? '群' : '私聊') + '尾号 ' + event.scope.slice(-4) + ' · ' + event.processed + ' 条来源记录');
+    }
+    async function runConnections() {
+      while (!signal.aborted) {
+        let connectionActive = true, reason = 'OneBot WebSocket 已关闭。';
+        try {
+          if (attempt > 0 && useSnowTokens) {
+            await refreshTokens();
+            if (signal.aborted) return;
+            activeHttpToken = httpToken;
+          }
+          await runner({ ...config, wsToken, httpToken, generate, send: requested === 'send', autonomousMedia: true, signal,
+            loadReplyFaces: (roleId) => roleId === 'zhiwei' ? readQQFaces(config.selfId) : [],
+            shouldContinue: () => connectionActive && !paused && !signal.aborted,
+            generationToken: () => generation,
+            onEvent: (event) => { if (connectionActive && !signal.aborted) onEvent(event); },
+          });
+        } catch (error) {
+          reason = error?.message ?? String(error);
+          if (!signal.aborted && fatalConnectionError.test(reason)) {
+            note('桥接连接失败：' + reason);
+            return;
+          }
+        } finally { connectionActive = false; }
+        if (signal.aborted) return;
+        groupAuthorized = false;
+        state = 'reconnecting';
+        const waitMs = reconnectDelaysMs[Math.min(attempt, reconnectDelaysMs.length - 1)];
+        attempt++;
+        note(reason + ' 第 ' + attempt + ' 次重连将在 ' + waitMs / 1_000 + ' 秒后尝试。');
+        await delay(waitMs, undefined, { signal });
+        if (signal.aborted) return;
+        state = 'connecting';
+      }
+    }
+    running = Promise.resolve().then(runConnections).catch((error) => {
+      if (!signal.aborted) note('桥接连接失败：' + error.message);
+    }).finally(() => { if (controller === thisController) clearConnection(); });
     return status();
   }
   async function stop() {
-    if (controller) controller.abort();
-    if (running) await running;
-    else { state = 'stopped'; mode = null; paused = false; }
+    if (controller) {
+      controller.abort();
+      note('桥接已停止。');
+    }
+    clearConnection();
     return status();
   }
   async function pause(value) {

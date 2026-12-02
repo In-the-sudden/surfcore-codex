@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -10,6 +10,29 @@ const data = await mkdtemp(join(tmpdir(), 'surfcore-role-store-'));
 process.env.SURFCORE_DATA_DIR = data;
 const store = await import('../plugin/src/store.mjs');
 const storage = await import('../plugin/src/role-storage.mjs');
+const lockPath = join(data, '.role-storage.lock');
+
+test('a lock left by a dead process is recovered', async (t) => {
+  t.after(() => rm(lockPath, { force: true }));
+  const { stdout } = await promisify(execFile)(process.execPath, ['-e', 'console.log(process.pid)']);
+  const pid = Number(stdout.trim());
+  await writeFile(lockPath, JSON.stringify({ pid, at: new Date().toISOString() }));
+  assert.equal(await storage.withRoleStorageLock(() => 'recovered'), 'recovered');
+  assert.equal(storage.defaultIsProcessAlive(pid), false);
+  assert.equal(storage.defaultIsProcessAlive(process.pid), true);
+  assert.ok(!(await readdir(data)).some((name) => name.startsWith('.role-storage.lock')));
+});
+
+test('old empty and malformed locks are recovered', async (t) => {
+  t.after(() => rm(lockPath, { force: true }));
+  for (const content of ['', '{"pid":']) {
+    await writeFile(lockPath, content);
+    const old = new Date(Date.now() - 3_000);
+    await utimes(lockPath, old, old);
+    assert.equal(await storage.withRoleStorageLock(() => 'recovered', { staleEmptyMs: 1_000 }), 'recovered');
+    assert.ok(!(await readdir(data)).some((name) => name.startsWith('.role-storage.lock')));
+  }
+});
 
 test('moving role storage copies existing data without overwriting, and active processes follow the new directory', async () => {
   await store.listCharacters();

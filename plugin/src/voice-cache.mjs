@@ -1,8 +1,8 @@
-import { voiceRoot } from './local-installation.mjs';
 import { lstat, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { snapshotQQMusicDownloads } from './qq-music-download.mjs';
+import { getVoiceRoot } from './local-installation.mjs';
 
 export const SONG_DOWNLOAD_CACHE = 'qq-song-downloads';
 const hash = /^[a-f0-9]{64}$/u;
@@ -48,7 +48,7 @@ async function collectSongs(directory, paths) {
   });
 }
 
-export function createVoiceCache({ root = voiceRoot, temporaryRoot, limitBytes = 500_000_000 } = {}) {
+export function createVoiceCache({ root = getVoiceRoot(), temporaryRoot, limitBytes = 500_000_000 } = {}) {
   let status = { limitBytes, bytes: null, checkedAt: null, lastCleanup: null, error: null };
   let active = 0;
   let sweep;

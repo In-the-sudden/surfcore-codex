@@ -3,15 +3,12 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { ffmpegBinary } from './local-installation.mjs';
 
 const run = promisify(execFile);
 const MAX_VIDEO_BYTES = 30 * 1024 * 1024;
 
-function defaultFfmpeg() {
-  return process.env.SURFCORE_FFMPEG || 'ffmpeg';
-}
-
-export async function videoFrames(bytes, { ffmpeg = defaultFfmpeg() } = {}) {
+export async function videoFrames(bytes, { ffmpeg = ffmpegBinary() } = {}) {
   if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_VIDEO_BYTES) return { error: '视频大小超限或无效' };
   const directory = await mkdtemp(join(tmpdir(), 'surfcore-video-'));
   try {

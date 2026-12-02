@@ -1,3 +1,4 @@
+import './isolated-installation.mjs';
 import assert from 'node:assert/strict';
 import * as songs from '../plugin/src/qq-song.mjs';
 import { spawnSync } from 'node:child_process';
@@ -7,8 +8,9 @@ import { dirname, join, relative } from 'node:path';
 import test from 'node:test';
 import { resolveSong } from '../plugin/src/qq-song.mjs';
 import { normalizeWav } from '../plugin/src/voice-wav.mjs';
+import { ffmpegBinary } from '../plugin/src/local-installation.mjs';
 
-const ffmpeg = process.env.SURFCORE_FFMPEG || 'ffmpeg';
+const ffmpeg = ffmpegBinary();
 const canDecode = spawnSync(ffmpeg, ['-version'], { windowsHide: true, timeout: 3000 }).status === 0;
 const unexpectedFetch = async () => assert.fail('Local song selection should be offline');
 
