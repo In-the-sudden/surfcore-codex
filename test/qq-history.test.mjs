@@ -143,6 +143,68 @@ test('gateway errors and empty pages return a safe status', async () => {
   assert.match(empty.text, /没有.*消息/u);
 });
 
+test('SnowLuma quotes without message_type stay within the verified group or friend scope', async () => {
+  for (const [incoming, row, expected] of [
+    [group, groupEvent({ message_type: undefined }), /今天做了蛋糕/],
+    [direct, privateEvent({ message_type: undefined, self_id: self }), /朋友的留言/],
+    [direct, privateEvent({ message_type: undefined, target_id: self }), /朋友的留言/],
+    [direct, privateEvent({ message_type: undefined, user_id: self, target_id: peer }), /朋友的留言/],
+    [direct, privateEvent({ message_type: null }), /经好友历史核实/],
+  ]) {
+    const calls = [];
+    const result = await createConversationReader({ ...incoming, quotedMessageId: row.message_id }, async (action, body) => {
+      calls.push(action);
+      if (action === 'get_msg') return row;
+      assert.equal(action, 'get_friend_msg_history');
+      assert.deepEqual(body, { user_id: peer, message_id: row.message_id, count: 1 });
+      return { messages: [privateEvent({ message_type: undefined, message: [text('经好友历史核实')] })] };
+    })('quoted');
+    assert.match(result.text, expected);
+    assert.deepEqual(calls, row.self_id == null && row.target_id == null && incoming.kind === 'private'
+      ? ['get_msg', 'get_friend_msg_history'] : ['get_msg']);
+  }
+});
+
+test('SnowLuma missing message_type does not bypass quote isolation, recall or ID validation', async () => {
+  for (const [incoming, base, overrides] of [
+    ...[
+      { group_id: groupId + 1 }, { user_id: undefined }, { self_id: member },
+      { message_type: 'private' }, { recalled: true }, { is_recalled: '1' }, { message_id: 99 },
+    ].map((overrides) => [group, groupEvent({ message_type: undefined }), overrides]),
+    ...[
+      { user_id: member }, { target_id: member }, { self_id: member },
+      { user_id: self }, { user_id: self, target_id: member }, { group_id: groupId },
+      { sender: { group_id: groupId } }, { sub_type: 'group' }, { message_type: 'group' },
+      { deleted: true }, { message_id: 99 }, { message_id: 'invalid' },
+    ].map((overrides) => [direct, privateEvent({ message_type: undefined }), overrides]),
+  ]) {
+    const row = { ...base, ...overrides };
+    const result = await createConversationReader({ ...incoming, quotedMessageId: base.message_id }, async () => row)('quoted');
+    assert.match(result.text, /暂时无法读取/);
+    assert.equal(result.quotedMedia, undefined);
+  }
+  for (const confirmed of [
+    privateEvent({ message_type: undefined, recalled: true }),
+    privateEvent({ message_type: undefined, sender: { group_id: groupId } }),
+    privateEvent({ message_type: undefined, user_id: member }),
+  ]) {
+    const result = await createConversationReader({ ...direct, quotedMessageId: 32 }, async (action) =>
+      action === 'get_msg' ? privateEvent({ message_type: undefined }) : { messages: [confirmed] })('quoted');
+    assert.match(result.text, /暂时无法读取/);
+  }
+});
+
+test('temporary private conversations with group evidence never request quotes or history', async () => {
+  let calls = 0;
+  const action = async () => { calls++; return privateEvent({ self_id: self }); };
+  for (const subType of [undefined, 'friend', 'group']) {
+    const reader = createConversationReader({ ...direct, quotedMessageId: 32, privateGroup: true, subType }, action);
+    assert.match((await reader('quoted')).text, /暂时无法读取/);
+    assert.match((await reader('history')).text, /暂时无法读取/);
+  }
+  assert.equal(calls, 0);
+});
+
 test('history suppresses a duplicate with a known recall and caps combined text', async () => {
   const duplicate = groupEvent({ message_id: 95, message: [text('被撤回的重复原文')] });
   const repeated = groupEvent({ message_id: 96, message: [text('仅出现一次')] });

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { availableMemoryChars, dailyMemoryLimit, memoryDay, memoryProcessingDue } from '../plugin/src/memory-daily-policy.mjs';
+import { availableMemoryChars, dailyMemoryLimit, memoryDay, memoryProcessingDue, QUIET_INTERVAL_MS, retryBackoffMs } from '../plugin/src/memory-daily-policy.mjs';
 
 const group = { scope: 'qq-group-10005', owner: '10001' };
 const privateChat = { scope: 'qq-10002', owner: '10001' };
@@ -49,4 +49,15 @@ test('remaining daily output cannot go negative and owner is unlimited', () => {
   assert.equal(availableMemoryChars(300, 400), 0);
   assert.equal(availableMemoryChars(null, 1000), null);
   assert.throws(() => availableMemoryChars(100, -1));
+});
+
+test('quiet interval uses the newest pending record and respects the processing cooldown', () => {
+  const firstPendingAt = '2026-11-08T00:00:00Z', lastPendingAt = '2026-11-08T00:10:00Z';
+  assert.equal(QUIET_INTERVAL_MS, 15 * 60_000);
+  assert.equal(memoryProcessingDue({ firstPendingAt, lastPendingAt, now: '2026-11-08T00:24:59Z' }).due, false);
+  assert.equal(memoryProcessingDue({ firstPendingAt, lastPendingAt, now: '2026-11-08T00:25:00Z' }).due, true);
+  const cooldown = memoryProcessingDue({ firstPendingAt, lastPendingAt, lastProcessedAt: '2026-11-08T00:20:00Z', now: '2026-11-08T01:00:00Z' });
+  assert.equal(cooldown.due, false);
+  assert.equal(cooldown.dueAt, '2026-11-08T02:20:00.000Z');
+  assert.deepEqual([0, 1, 2, 9].map(retryBackoffMs), [5, 15, 60, 60].map((minutes) => minutes * 60_000));
 });

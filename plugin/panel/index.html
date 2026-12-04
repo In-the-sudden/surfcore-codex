@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/memory-graph.css">
   <script src="/panel.js" defer></script>
   <script src="/qq.js" defer></script>
+  <script src="/memory-cloud.js" defer></script>
 </head>
 <body>
   <svg class="bg-waves" aria-hidden="true" viewBox="0 0 1200 720" preserveAspectRatio="none">
@@ -467,9 +468,24 @@
         </div>
 
         <div class="subpanel" data-subpanel="memory:extraction" hidden>
+          <div class="sl-card" id="extraction-summary-card">
+            <div class="section-head">
+              <div>
+                <span class="eyebrow">EXTRACTION QUEUE</span>
+                <h3>跨会话提炼总览与批量补跑</h3>
+              </div>
+              <div class="actions">
+                <button id="extraction-run-all" type="button">一键提炼全部待处理对话</button>
+                <button id="extraction-summary-refresh" type="button" class="secondary">刷新概览</button>
+              </div>
+            </div>
+            <p id="extraction-summary-status" class="hint" role="status">正在汇总各会话待提炼进度…</p>
+            <div id="extraction-summary-list" class="extract-summary-list"></div>
+          </div>
+
           <div class="sl-card">
             <details id="extraction-details" open>
-              <summary>模型压缩与跨对话共享</summary>
+              <summary>单会话模型压缩与跨对话共享</summary>
               <p class="hint">选择一个群或私聊查看进度。每批最多 10 条记录，通过隐私筛选的概括可供其他群或会话召回，也可在这里撤销。</p>
               <p id="extraction-policy" class="hint"></p>
               <p id="extraction-status" role="status">请选择单个对话范围。</p>
@@ -481,10 +497,98 @@
 
         <div class="subpanel" data-subpanel="memory:graph" hidden>
           <div class="sl-card">
-            <h3>记忆关系图</h3>
-            <p class="hint">显示当前页记忆；连线表示同一范围内的时间顺序，大小表示当前权重。</p>
-            <div id="memory-graph" class="memory-graph" role="group" aria-label="记忆关系图"></div>
-            <p id="memory-graph-selection" role="status"></p>
+            <div class="section-head">
+              <div>
+                <span class="eyebrow">MEMORY CLOUD</span>
+                <h3>3D 记忆云与关系图</h3>
+              </div>
+              <div class="cloud-seg" role="group" aria-label="视图切换">
+                <button type="button" class="cloud-mode-btn is-active" data-cloud-mode="3d">3D 记忆云</button>
+                <button type="button" class="cloud-mode-btn" data-cloud-mode="2d">2D 简洁图</button>
+              </div>
+            </div>
+
+            <div id="memory-cloud-shell">
+              <div class="cloud-toolbar">
+                <div class="cloud-seg" role="group" aria-label="布局模式">
+                  <button type="button" class="cloud-layout-btn is-active" data-layout="cluster">主题星团</button>
+                  <button type="button" class="cloud-layout-btn" data-layout="ring">对话星环</button>
+                  <button type="button" class="cloud-layout-btn" data-layout="orbit">时间轨道</button>
+                </div>
+                <div class="cloud-seg" role="group" aria-label="时间范围">
+                  <button type="button" class="cloud-range-btn is-active" data-range="all">全部</button>
+                  <button type="button" class="cloud-range-btn" data-range="30d">近30天</button>
+                  <button type="button" class="cloud-range-btn" data-range="7d">近7天</button>
+                </div>
+                <select id="cloud-kind" aria-label="按类型筛选">
+                  <option value="">全部类型</option>
+                  <option value="fact">事实 (fact)</option>
+                  <option value="preference">偏好 (preference)</option>
+                  <option value="event">事件 (event)</option>
+                  <option value="plan">计划 (plan)</option>
+                  <option value="relation">关系 (relation)</option>
+                </select>
+                <input id="cloud-search" type="search" maxlength="100" placeholder="筛选记忆云节点…">
+                <label class="check"><input id="cloud-show-archived" type="checkbox">显示已归档</label>
+                <button id="cloud-recall-btn" type="button" class="secondary compact">模拟召回灯光</button>
+                <button id="cloud-reset" type="button" class="secondary compact">重置视角</button>
+                <button id="cloud-fullscreen" type="button" class="secondary compact">全屏</button>
+              </div>
+
+              <div class="cloud-stage">
+                <canvas id="memory-cloud-canvas" aria-label="3D 记忆云交互画布"></canvas>
+                <div class="cloud-legend" aria-hidden="true">
+                  <span class="legend-item"><span class="legend-dot fact"></span>事实</span>
+                  <span class="legend-item"><span class="legend-dot preference"></span>偏好</span>
+                  <span class="legend-item"><span class="legend-dot event"></span>事件</span>
+                  <span class="legend-item"><span class="legend-dot plan"></span>计划</span>
+                  <span class="legend-item"><span class="legend-dot relation"></span>关系</span>
+                  <span class="legend-item">拖拽旋转 · 滚轮缩放 · 点击节点编辑</span>
+                </div>
+                <aside id="cloud-drawer" class="cloud-drawer" hidden>
+                  <div class="cloud-drawer-head">
+                    <h4 id="cloud-drawer-title">记忆节点</h4>
+                    <button id="cloud-drawer-close" type="button" class="secondary compact">关闭</button>
+                  </div>
+                  <p id="cloud-drawer-meta" class="hint"></p>
+                  <div id="cloud-drawer-tags" class="tag-row"></div>
+                  <div class="actions">
+                    <button id="cloud-drawer-boost" type="button" class="secondary compact">强化</button>
+                    <button id="cloud-drawer-pin" type="button" class="secondary compact">永久固定</button>
+                    <button id="cloud-drawer-archive" type="button" class="secondary compact">仅存档</button>
+                  </div>
+                  <form id="cloud-card-form">
+                    <label>谁<input id="cloud-drawer-who" type="text" maxlength="500"></label>
+                    <label>事件<textarea id="cloud-drawer-event" rows="2" maxlength="500"></textarea></label>
+                    <label>感受<textarea id="cloud-drawer-feeling" rows="2" maxlength="500"></textarea></label>
+                    <div class="grid-2">
+                      <label>类型<select id="cloud-drawer-kind">
+                        <option value="">默认</option>
+                        <option value="fact">事实</option>
+                        <option value="preference">偏好</option>
+                        <option value="event">事件</option>
+                        <option value="plan">计划</option>
+                        <option value="relation">关系</option>
+                      </select></label>
+                      <label>重要程度<select id="cloud-drawer-importance">
+                        <option value="1">普通</option>
+                        <option value="2">重要</option>
+                        <option value="3">特别重要</option>
+                      </select></label>
+                    </div>
+                    <label>标签（逗号分隔）<input id="cloud-drawer-tags-input" type="text" maxlength="200" placeholder="如：编程, 偏好"></label>
+                    <button id="cloud-drawer-save" type="submit">保存卡片</button>
+                  </form>
+                </aside>
+              </div>
+              <p id="cloud-stats" class="hint" role="status"></p>
+            </div>
+
+            <div id="memory-graph-box" hidden>
+              <p class="hint">显示当前页记忆；连线表示同一范围内的时间顺序，大小表示当前权重。</p>
+              <div id="memory-graph" class="memory-graph" role="group" aria-label="记忆关系图"></div>
+              <p id="memory-graph-selection" role="status"></p>
+            </div>
           </div>
 
           <div class="sl-card">

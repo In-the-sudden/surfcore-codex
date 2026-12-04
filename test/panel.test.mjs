@@ -366,3 +366,52 @@ test('panel storage settings move role data only through an authenticated reques
     assert.equal((await store.listMemoryPage('memory-api', { scope: 'shared' })).items[0].note, 'shared private fact');
   } finally { await panel.close(); }
 });
+
+test('memory cloud and run-all endpoints authenticate, summarize schedules and extract across scopes', async () => {
+  const role = 'cloud-api';
+  await store.createCharacter(role, '# Cloud API');
+  await store.addMemory(role, 'codex', { incoming: 'likes guitar' });
+  await store.addMemory(role, 'qq-10006', { incoming: 'likes piano' });
+  await store.addMemory(role, 'shared', { note: 'manual note' });
+  const panel = await startPanel({ port: 0, memoryGenerate: async ({ message }) => {
+    const { records } = JSON.parse(message);
+    return JSON.stringify({ candidates: [{ sourceIds: records.map((record) => record.sourceId), who: 'A', event: '喜欢音乐', feeling: '开心',
+      importance: 2, kind: 'preference', tags: ['music'] }] });
+  } });
+  const url = new URL(panel.url), headers = { 'X-SurfCore-Key': new URLSearchParams(url.hash.slice(1)).get('access'), 'Content-Type': 'application/json' };
+  const cloudPath = '/api/memory/cloud?characterId=' + role, summaryPath = '/api/memory/extraction-summary?characterId=' + role;
+  const get = async (path) => {
+    const response = await fetch(url.origin + path, { headers });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const post = (data, extraHeaders = headers) => fetch(url.origin + '/api/memory/extraction/run-all', { method: 'POST', headers: extraHeaders, body: JSON.stringify(data) });
+  try {
+    for (const path of [cloudPath, summaryPath]) assert.equal((await fetch(url.origin + path)).status, 401);
+    assert.equal((await post({ characterId: role }, { 'Content-Type': 'application/json' })).status, 401);
+    assert.equal((await post({ characterId: role }, { ...headers, Origin: 'https://example.com' })).status, 403);
+    const before = await get(summaryPath);
+    assert.equal(before.pending, 2);
+    assert.deepEqual(before.scopes.map((item) => item.scope), ['codex', 'qq-10006']);
+    assert.ok(before.scopes.every((item) => item.lastPendingAt && item.schedule.attempts === 0));
+    assert.equal((await get(cloudPath)).stats.total, 3);
+    const response = await post({ characterId: role });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true, processedScopes: 2, created: 2, scanned: 2, skipped: 0, errors: [] });
+    const after = await get(summaryPath);
+    assert.equal(after.pending, 0);
+    assert.deepEqual(after.scopes, []);
+    assert.equal(after.schedules.length, 2);
+    assert.ok(after.schedules.every((schedule) => schedule.lastAttemptAt && schedule.error === null));
+    const cloud = await get(cloudPath + '&range=7d&q=music');
+    assert.equal(cloud.stats.total, 2);
+    assert.ok(cloud.nodes.every((node) => node.kind === 'preference' && node.tags[0] === 'music' && node.extractionState === 'card'));
+    assert.ok(cloud.edges.some((edge) => edge.type === 'tag'));
+    assert.equal((await get(cloudPath + '&scope=codex')).nodes.length, 1);
+    for (const path of [cloudPath + '&range=bad', cloudPath + '&scope=../outside', '/api/memory/cloud?characterId=missing', '/api/memory/extraction-summary?characterId=missing']) {
+      assert.equal((await fetch(url.origin + path, { headers })).status, 400);
+    }
+    assert.equal((await post({ characterId: role, maxBatches: 999 })).status, 400);
+    assert.equal((await post({ characterId: 'missing' })).status, 400);
+  } finally { await panel.close(); }
+});

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -25,7 +25,7 @@ test('ten pending records trigger immediately and each scope retains its own pen
   assert.equal((await store.extractionStatus('automatic', 'qq-10003')).pending, 1);
 });
 
-test('under ten waits two hours and oversize summaries stay pending', async () => {
+test('under ten waits for quiet and oversize summaries stay pending', async () => {
   await store.createCharacter('automatic-wait', '# Automatic wait');
   await store.addMemory('automatic-wait', 'qq-10004', { incoming: '一条', reply: '回复' });
   const now = Date.now();
@@ -39,21 +39,21 @@ test('under ten waits two hours and oversize summaries stay pending', async () =
   assert.equal((await store.extractionStatus('automatic-wait', 'qq-10004')).pending, 1);
 });
 
-test('a full daily allowance recompresses previous summaries and new records within the same limit', async () => {
+test('remaining daily allowance permits recompression of previous summaries and new records', async () => {
   await store.createCharacter('automatic-limit', '# Automatic limit');
   const now = Date.now();
   for (let index = 0; index < 10; index++) await store.addMemory('automatic-limit', 'qq-10005', { incoming: '一条' + index, reply: '回复' });
   const first = await autoExtractMemory('automatic-limit', 'qq-10005', { owner: '10001', now, generate: async ({ message }) => {
     const input = JSON.parse(message);
-    return JSON.stringify({ candidates: [{ sourceIds: [input.records[0].sourceId], who: '', event: '字'.repeat(100), feeling: '', importance: 1 }] });
+    return JSON.stringify({ candidates: [{ sourceIds: [input.records[0].sourceId], who: '', event: '字'.repeat(80), feeling: '', importance: 1 }] });
   } });
   assert.equal(first.processed, 10);
-  for (let index = 0; index < 10; index++) await store.addMemory('automatic-limit', 'qq-10005', { incoming: '下一条' + index, reply: '回复' });
+  for (let index = 0; index < 10; index++) await store.addMemory('automatic-limit', 'qq-10005', { incoming: '新' });
   const second = await autoExtractMemory('automatic-limit', 'qq-10005', { owner: '10001', now, generate: async ({ message }) => {
     const input = JSON.parse(message);
     assert.equal(input.maxChars, 100);
     assert.equal(input.records.length, 10);
-    assert.equal(input.previousCandidates[0].event, '字'.repeat(100));
+    assert.equal(input.previousCandidates[0].event, '字'.repeat(80));
     return JSON.stringify({ candidates: [{ sourceIds: [input.records[0].sourceId], previousCandidateIds: [input.previousCandidates[0].id],
       who: '', event: '合'.repeat(100), feeling: '', importance: 1 }] });
   } });
@@ -138,4 +138,50 @@ test('status reports when automatic model compression is in progress and when it
   assert.equal(retry.automatic.state, 'retry');
   assert.ok(Date.parse(retry.automatic.dueAt) > Date.parse(retry.automatic.lastFailureAt));
   assert.equal(retry.pending, 10);
+});
+
+test('bridge schedules quiet time from the latest pending record and uses the returned failure backoff', async () => {
+  const { createMessageHandler } = await import('../plugin/src/bridge.mjs');
+  const role = 'bridge-quiet', scope = 'qq-10001', now = Date.now();
+  await store.createCharacter(role, '# Quiet');
+  await store.activateCharacter(role);
+  await writeFile(join(process.env.SURFCORE_DATA_DIR, 'characters', role, scope + '.jsonl'), [
+    { id: 'a'.repeat(24), at: new Date(now - 30 * 60_000).toISOString(), incoming: 'early record' },
+    { id: 'b'.repeat(24), at: new Date(now - 5 * 60_000).toISOString(), incoming: 'latest record' },
+  ].map(JSON.stringify).join('\n') + '\n');
+  const status = await store.extractionStatus(role, scope);
+  assert.equal(status.firstPendingAt, new Date(now - 30 * 60_000).toISOString());
+  assert.equal(status.lastPendingAt, new Date(now - 5 * 60_000).toISOString());
+  const timers = new Map(), observations = [];
+  let clock = now;
+  const handle = createMessageHandler({ owner: '10001', selfId: '10002',
+    autoExtract: async (id, pendingScope, options) => {
+      const result = await autoExtractMemory(id, pendingScope, { ...options, now: clock,
+        generate: async () => { throw new Error('retry later'); } });
+      observations.push(result);
+      return result;
+    },
+    scheduleTimer: (callback, delay) => { timers.set(callback, delay); return callback; },
+    cancelTimer: (callback) => timers.delete(callback), onError: () => {},
+  });
+  const fire = async () => {
+    const [callback] = timers.keys();
+    assert.ok(callback);
+    timers.delete(callback); callback();
+    // Wait for the asynchronous storage checks without running a real timer.
+    for (let index = 0; index < 1000 && !timers.size; index++) await new Promise((resolve) => setTimeout(resolve, 1));
+    assert.equal(timers.size, 1);
+  };
+  try {
+    await handle.resumeExtractions();
+    await fire();
+    assert.equal(observations[0].reason, 'waiting');
+    assert.equal(Date.parse(observations[0].dueAt), now + 10 * 60_000);
+    assert.ok([...timers.values()][0] > 9 * 60_000);
+    clock = now + 10 * 60_000;
+    await fire();
+    assert.equal(observations[1].error, 'retry later');
+    assert.equal(Date.parse(observations[1].dueAt), clock + 5 * 60_000);
+    assert.equal((await store.extractionSchedule(role, scope)).attempts, 1);
+  } finally { await handle.close(); }
 });

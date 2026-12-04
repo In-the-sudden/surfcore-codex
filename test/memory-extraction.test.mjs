@@ -8,7 +8,7 @@ const data = await mkdtemp(join(tmpdir(), 'surfcore-extraction-'));
 process.env.SURFCORE_DATA_DIR = data;
 process.env.SURFCORE_QQ_OWNER = '10001';
 const store = await import('../plugin/src/store.mjs');
-const { extractMemoryBatch } = await import('../plugin/src/memory-extraction.mjs');
+const { extractMemoryBatch, parseExtraction, listPendingExtractions, extractAllPending, autoExtractMemory, memoryExtractionStatus } = await import('../plugin/src/memory-extraction.mjs');
 
 test('batch preserves provenance and scope, and successful processing is idempotent', async () => {
   await store.createCharacter('extract', '# Extract');
@@ -145,4 +145,128 @@ test('replies informed by cross-conversation recall stay local during subsequent
     } });
     assert.equal((await store.readMemory(role, destination))[0].reply, sharedText);
   } finally { await handle.close(); }
+});
+
+test('fenced JSON and surrounding text normalize optional kind and tags', () => {
+  const [card, legacy] = parseExtraction('Result:\n```json\n' + JSON.stringify({ candidates: [
+    { event: '返回', kind: ' preference ', tags: [' 音乐 ', '', '音乐', 3, '学习', 'a', 'b', 'c', 'd', 'e'] },
+    { event: '普通事件', kind: 'unknown', tags: [' ', null] },
+  ] }) + '\n```\n');
+  assert.equal(card.kind, 'preference');
+  assert.deepEqual(card.tags, ['音乐', '学习', 'a', 'b', 'c', 'd']);
+  assert.deepEqual(legacy, { event: '普通事件' });
+  assert.throws(() => parseExtraction('```json\n{broken}\n```'), /JSON/);
+});
+
+test('daily character budget processes a fitting prefix and preserves the remaining source', async () => {
+  const role = 'prefix-budget', scope = 'qq-10002';
+  await store.createCharacter(role, '# Prefix');
+  await store.addMemory(role, scope, { incoming: '😀'.repeat(60) });
+  await store.addMemory(role, scope, { incoming: '二'.repeat(60) });
+  const result = await extractMemoryBatch(role, scope, { generate: async ({ message }) => {
+    const { records } = JSON.parse(message);
+    assert.equal(records.length, 1);
+    return JSON.stringify({ candidates: [{ sourceIds: [records[0].sourceId], who: '', event: '一'.repeat(50), feeling: '', importance: 1,
+      kind: 'fact', tags: [' 标签 ', '标签'] }] });
+  } });
+  assert.equal(result.processed, 1);
+  assert.equal(result.pending, 1);
+  assert.equal(result.remaining, 50);
+  assert.equal(result.candidates[0].kind, 'fact');
+  assert.deepEqual(result.candidates[0].tags, ['标签']);
+  let calls = 0;
+  await assert.rejects(extractMemoryBatch(role, scope, { generate: async () => { calls++; return '{"candidates":[]}'; } }), /额度/);
+  assert.equal(calls, 0);
+  assert.equal((await store.extractionStatus(role, scope)).pending, 1);
+});
+
+test('exhausted daily budget never calls the model and leaves pending records untouched', async () => {
+  const role = 'exhausted-budget', scope = 'qq-10002';
+  await store.createCharacter(role, '# Exhausted');
+  await store.addMemory(role, scope, { incoming: '记住' });
+  await extractMemoryBatch(role, scope, { generate: async ({ message }) => JSON.stringify({ candidates: [{
+    sourceIds: [JSON.parse(message).records[0].sourceId], who: '', event: '字'.repeat(100), feeling: '', importance: 1,
+  }] }) });
+  await store.addMemory(role, scope, { incoming: '新' });
+  await assert.rejects(extractMemoryBatch(role, scope, { generate: async () => { assert.fail('exhausted budget called model'); } }), /额度/);
+  assert.equal((await store.extractionStatus(role, scope)).pending, 1);
+});
+
+test('failed attempts persist error and use escalating short retries, with success resetting state', async () => {
+  const role = 'short-retry', scope = 'qq-10001', now = Date.now();
+  await store.createCharacter(role, '# Retry');
+  for (let index = 0; index < 10; index++) await store.addMemory(role, scope, { incoming: '新' });
+  let calls = 0;
+  const generate = async () => { calls++; throw new Error('temporary failure'); };
+  const first = await autoExtractMemory(role, scope, { owner: '10001', now, generate });
+  assert.equal(Date.parse(first.dueAt), now + 5 * 60_000);
+  const schedule = await store.extractionSchedule(role, scope);
+  assert.equal(schedule.attempts, 1);
+  assert.equal(schedule.error, 'temporary failure');
+  assert.equal(schedule.lastAttemptAt, new Date(now).toISOString());
+  assert.equal((await autoExtractMemory(role, scope, { owner: '10001', now: now + 5 * 60_000 - 1, generate })).reason, 'retry');
+  assert.equal(calls, 1);
+  const second = await autoExtractMemory(role, scope, { owner: '10001', now: now + 5 * 60_000, generate });
+  assert.equal(Date.parse(second.dueAt), now + 20 * 60_000);
+  assert.equal((await store.extractionSchedule(role, scope)).attempts, 2);
+  assert.equal((await memoryExtractionStatus(role, scope, { owner: '10001', now: now + 6 * 60_000 })).automatic.state, 'retry');
+  await extractMemoryBatch(role, scope, { generate: async () => '{"candidates":[]}' });
+  const after = await store.extractionSchedule(role, scope);
+  assert.equal(after.attempts, 0);
+  assert.equal(after.error, null);
+  assert.equal(after.lastFailureAt, null);
+});
+
+test('pending summaries include latest timestamps and run-all obeys caps while isolating failures', async () => {
+  const role = 'all-pending';
+  await store.createCharacter(role, '# All pending');
+  for (let index = 0; index < 3; index++) await store.addMemory(role, 'codex', { incoming: '待处理' });
+  await store.addMemory(role, 'qq-10002', { incoming: '长'.repeat(101) });
+  await store.addMemory(role, 'qq-10003', { incoming: '短' });
+  await store.addMemory(role, 'shared', { note: '手记' });
+  const before = await listPendingExtractions(role);
+  assert.equal(before.pending, 5);
+  assert.equal(before.scopes.length, 3);
+  assert.ok(before.scopes.every((scope) => scope.firstPendingAt && scope.lastPendingAt && scope.schedule));
+  const generate = async () => '{"candidates":[]}';
+  const capped = await extractAllPending(role, { generate, maxRecords: 2 });
+  assert.deepEqual(capped, { ok: true, processedScopes: 1, created: 0, scanned: 2, skipped: 3, errors: [] });
+  const result = await extractAllPending(role, { generate });
+  assert.equal(result.ok, false);
+  assert.equal(result.processedScopes, 2);
+  assert.equal(result.scanned, 2);
+  assert.equal(result.skipped, 1);
+  assert.equal(result.errors[0].scope, 'qq-10002');
+  assert.equal((await listPendingExtractions(role)).pending, 1);
+  await assert.rejects(extractAllPending(role, { maxRecords: 1001 }), /数量/);
+});
+
+test('unknown usage only blocks active fixed daily or weekly protection, including automatic extraction', async () => {
+  const settings = await import('../plugin/src/settings.mjs');
+  await settings.recordUsage(new Date(), null);
+  const cases = [
+    { id: 'usage-unlimited', limit: null, weeklyLimit: null, percentage: false, blocked: false },
+    { id: 'usage-daily', limit: 1000, weeklyLimit: null, percentage: false, blocked: true },
+    { id: 'usage-percent', limit: 1000, weeklyLimit: null, percentage: true, blocked: false },
+    { id: 'usage-weekly', limit: null, weeklyLimit: 5000, percentage: true, blocked: true },
+  ];
+  try {
+    for (const item of cases) {
+      await store.createCharacter(item.id, '# Usage');
+      for (let index = 0; index < 10; index++) await store.addMemory(item.id, 'qq-10001', { incoming: '新' });
+      await settings.setBudget(item.limit, item.weeklyLimit);
+      await settings.setQuotaPolicy({ enabled: item.percentage, primaryRemaining: 20, secondaryRemaining: 10 });
+      let calls = 0;
+      const generate = async () => { calls++; return '{"candidates":[]}'; };
+      if (item.blocked) await assert.rejects(extractMemoryBatch(item.id, 'qq-10001', { generate }), /未知模型用量/);
+      else {
+        assert.equal((await memoryExtractionStatus(item.id, 'qq-10001', { owner: '10001' })).automatic.state, 'due');
+        assert.equal((await autoExtractMemory(item.id, 'qq-10001', { owner: '10001', generate })).processed, 10);
+      }
+      assert.equal(calls, item.blocked ? 0 : 1);
+    }
+  } finally {
+    await settings.setBudget(null);
+    await settings.setQuotaPolicy({ enabled: false, primaryRemaining: 20, secondaryRemaining: 10 });
+  }
 });

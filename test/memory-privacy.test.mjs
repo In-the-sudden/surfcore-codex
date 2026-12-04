@@ -19,6 +19,17 @@ test('source risks remain restricted when a summary omits the sensitive details'
   }
 });
 
+test('voice transcripts and quotes follow content rules while opaque media remains restricted', () => {
+  for (const incoming of ['[语音转写] 我喜欢弹吉他', '[引用消息] 今天去公园散步']) {
+    assert.equal(assessMemoryPrivacy({ event: '普通活动' }, [{ incoming }]).status, 'review');
+  }
+  for (const incoming of ['[图片]', '[视频]', '[文件]', '[转发消息]']) {
+    assert.ok(assessMemoryPrivacy({}, [{ incoming }]).reasons.includes('media'));
+  }
+  assert.ok(assessMemoryPrivacy({}, [{ incoming: '[语音转写] 密码：private123' }]).reasons.includes('credential'));
+  assert.ok(assessMemoryPrivacy({}, [{ incoming: '[引用消息] 别告诉别人这件事' }]).reasons.includes('private'));
+});
+
 test('candidate-only risk is detected and unknown is never declared shareable', () => {
   const result = assessMemoryPrivacy({ event: '验证码：123456' }, [{ incoming: '普通对话' }]);
   assert.equal(result.status, 'restricted');

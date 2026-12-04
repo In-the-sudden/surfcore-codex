@@ -34,7 +34,7 @@ async function dispatch({ id, method, params }) {
       return send(id, {
         protocolVersion: protocolVersions.has(params?.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {} },
-        serverInfo: { name: 'surfcore-roles', version: '0.1.9' },
+        serverInfo: { name: 'surfcore-roles', version: '0.1.10' },
       });
     case 'ping':
       return send(id, {});

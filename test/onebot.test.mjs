@@ -32,7 +32,7 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
     if (req.url === '/get_msg' || req.url === '/get_friend_msg_history') {
       historyRequests.push({ path: req.url, body });
       const quote = {
-        message_type: 'private', sub_type: 'friend', user_id: 10002, message_id: -42,
+        sub_type: 'friend', user_id: 10002, message_id: -42,
         message: [{ type: 'text', data: { text: '引用上下文来自同一私聊' } }],
       };
       res.end(JSON.stringify({ status: 'ok', retcode: 0,
@@ -143,10 +143,12 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
     incomingEvent = sampleEvent('看看我引用的那条', 12);
     incomingEvent.message.unshift({ type: 'reply', data: { id: '-42' } });
     const localSent = Promise.withResolvers();
+    let quoteTurns = 0;
     const stickerRun = startOneBot({
       ...options, autonomousMedia: true,
       generate: async ({ conversationTools, message }) => {
-        if (conversationTools.canReadQuote) return { action: 'lookup', source: 'quoted' };
+        quoteTurns++;
+        assert.equal(conversationTools.canReadQuote, false);
         assert.match(message, /引用上下文来自同一私聊/);
         assert.deepEqual(conversationTools.stickers, [{ choice: 1, label: '先前收藏的动图' }]);
         return { action: 'speak', text: '我看到啦。', localSticker: 1 };
@@ -157,6 +159,7 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
     const stickerTimer = setTimeout(() => localSent.reject(new Error('Stored sticker did not send')), 2_500);
     try { await localSent.promise; }
     finally { clearTimeout(stickerTimer); }
+    assert.equal(quoteTurns, 1, 'the quote is available without a model lookup turn');
     assert.deepEqual(historyRequests, [
       { path: '/get_msg', body: { message_id: -42 } },
       { path: '/get_friend_msg_history', body: { user_id: 10002, message_id: -42, count: 1 } },
@@ -169,6 +172,39 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
     connection.write(Buffer.from([0x88, 2, 0x03, 0xe8]));
     connection.end();
     await stickerRun;
+
+    for (const send of [false, true]) {
+      historyRequests = [];
+      const completed = Promise.withResolvers();
+      const before = sendCalls;
+      let turns = 0;
+      const quoteRun = startOneBot({
+        ...options, send, autonomousMedia: false,
+        generate: async ({ message, conversationTools }) => {
+          turns++;
+          assert.match(JSON.parse(message).quotedMessage, /引用上下文来自同一私聊/);
+          assert.equal(conversationTools.canReadQuote, false);
+          assert.equal(conversationTools.canReadHistory, false);
+          assert.equal(conversationTools.canManage, false);
+          assert.deepEqual(conversationTools.stickers, []);
+          return { action: 'speak', text: '引用已预载。' };
+        },
+        onEvent: (event) => {
+          if (event.type === (send ? 'sent' : 'preview')) completed.resolve();
+          if (event.type === 'error') completed.reject(new Error(event.message));
+        },
+      });
+      quoteRun.catch(completed.reject);
+      const timer = setTimeout(() => completed.reject(new Error('Quote preload did not complete')), 2500);
+      try { await completed.promise; }
+      finally { clearTimeout(timer); }
+      assert.equal(turns, 1);
+      assert.deepEqual(historyRequests.map(({ path }) => path), ['/get_msg', '/get_friend_msg_history']);
+      assert.equal(sendCalls, before + Number(send));
+      connection.write(Buffer.from([0x88, 2, 0x03, 0xe8]));
+      connection.end();
+      await quoteRun;
+    }
   } finally {
     connection?.destroy();
     server.close();

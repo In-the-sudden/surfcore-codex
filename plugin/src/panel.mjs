@@ -13,7 +13,8 @@ import { createQQManager } from './qq-manager.mjs';
 import { createSnowLumaManager } from './snowluma-manager.mjs';
 import { getRoleStorage, moveRoleStorage } from './role-storage.mjs';
 import { chooseStorageFolder, openStorageFolder } from './storage-ui.mjs';
-import { extractionStatus, memoryExtractionStatus, extractMemoryBatch } from './memory-extraction.mjs';
+import { extractionStatus, memoryExtractionStatus, extractMemoryBatch, listPendingExtractions, extractAllPending } from './memory-extraction.mjs';
+import { memoryCloud } from './store.mjs';
 import { memoryActivityDates, revokeSharedMemoryConcept } from './store.mjs';
 import { dailyMemoryLimit, memoryDay } from './memory-daily-policy.mjs';
 import { readDiary, appendDiary, replaceDiaryToday, deleteDiaryToday, composeDiary, reviewDiaryOnOpen } from './diary.mjs';
@@ -28,6 +29,7 @@ const ASSETS = new Map([
   ['/panel.css', ['panel.css', 'text/css; charset=utf-8']],
   ['/memory-graph.css', ['memory-graph.css', 'text/css; charset=utf-8']],
   ['/panel.js', ['panel.js', 'text/javascript; charset=utf-8']],
+  ['/memory-cloud.js', ['memory-cloud.js', 'text/javascript; charset=utf-8']],
   ['/qq.js', ['qq.js', 'text/javascript; charset=utf-8']],
 ]);
 
@@ -130,6 +132,17 @@ export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT
         const includeShared = scope === 'codex' || (/^[1-9][0-9]{3,14}$/.test(owner || '') && scope === 'qq-' + owner);
         return json(res, 200, await memoryRecallPreview(id, scope, { includeShared }));
       }
+      if (method === 'GET' && path === '/api/memory/extraction-summary') {
+        const id = url.searchParams.get('characterId');
+        await requireCharacter(id);
+        return json(res, 200, await listPendingExtractions(id));
+      }
+      if (method === 'GET' && path === '/api/memory/cloud') {
+        const id = url.searchParams.get('characterId');
+        await requireCharacter(id);
+        return json(res, 200, await memoryCloud(id, { scope: url.searchParams.get('scope') || '',
+          range: url.searchParams.get('range') || 'all', q: url.searchParams.get('q') || '' }));
+      }
       if (method === 'GET' && path === '/api/memory/extraction') {
         const id = url.searchParams.get('id'), scope = url.searchParams.get('scope');
         await requireCharacter(id);
@@ -225,6 +238,11 @@ export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT
           return json(res, 200, await updateMemoryWeight(data.characterId, data.scope, data.memoryId, data.action, data.enabled));
         case '/api/memory/card':
           return json(res, 200, await updateMemoryCard(data.characterId, data.scope, data.memoryId, data.card));
+        case '/api/memory/extraction/run-all': {
+          await requireCharacter(data.characterId);
+          const owner = (await qq.status()).config.owner || process.env.SURFCORE_QQ_OWNER;
+          return json(res, 200, await extractAllPending(data.characterId, { ...data, owner, generate: memoryGenerate }));
+        }
         case '/api/memory/extraction': {
           await requireCharacter(data.characterId);
           const owner = (await qq.status()).config.owner || process.env.SURFCORE_QQ_OWNER;

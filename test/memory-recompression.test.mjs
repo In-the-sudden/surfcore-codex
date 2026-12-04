@@ -27,8 +27,8 @@ test('manual extraction obeys final Unicode character allowance and preserves fa
     return output(candidate([input.records[0].sourceId], '字'.repeat(101)));
   }), /今日额度/);
   assert.equal((await store.extractionStatus('manual-limit', scope)).pending, 1);
-  const result = await extract('manual-limit', async ({ message }) => output(candidate([JSON.parse(message).records[0].sourceId], '字'.repeat(100))));
-  assert.equal(result.todayChars, 100);
+  const result = await extract('manual-limit', async ({ message }) => output(candidate([JSON.parse(message).records[0].sourceId], '字'.repeat(80))));
+  assert.equal(result.todayChars, 80);
   await store.addMemory('manual-limit', scope, { incoming: '又练了一次' });
   const file = join(data, 'characters/manual-limit/' + scope + '.jsonl');
   const original = await readFile(file, 'utf8');
@@ -36,7 +36,7 @@ test('manual extraction obeys final Unicode character allowance and preserves fa
     const input = JSON.parse(message);
     return output(candidate([input.records[0].sourceId], '长'.repeat(101), [input.previousCandidates[0].id]));
   }), /今日额度/);
-  assert.equal((await store.extractionStatus('manual-limit', scope)).todayChars, 100);
+  assert.equal((await store.extractionStatus('manual-limit', scope)).todayChars, 80);
   const merged = await extract('manual-limit', async ({ message }) => {
     const input = JSON.parse(message);
     return output(candidate([input.records[0].sourceId], '\u{1f600}'.repeat(100), [input.previousCandidates[0].id]));
@@ -137,11 +137,11 @@ test('legacy summaries count until replaced, while older days do not enter the d
   const first = await store.extractionStatus('legacy-merge', scope);
   const file = join(data, 'characters/legacy-merge/memory-extractions.jsonl');
   await appendFile(file, JSON.stringify({ version: 1, scope, sourceIds: [first.batch[0].sourceId],
-    candidates: [{ ...candidate([first.batch[0].sourceId], '旧'.repeat(100)), id: '11111111-1111-1111-1111-111111111111' }], at: new Date().toISOString() }) + '\n');
+    candidates: [{ ...candidate([first.batch[0].sourceId], '旧'.repeat(80)), id: '11111111-1111-1111-1111-111111111111' }], at: new Date().toISOString() }) + '\n');
   await store.addMemory('legacy-merge', scope, { incoming: '今天的新消息' });
   await extract('legacy-merge', async ({ message }) => {
     const input = JSON.parse(message);
-    assert.equal(input.previousCandidates[0].event.length, 100);
+    assert.equal(input.previousCandidates[0].event.length, 80);
     return output(candidate([input.records[0].sourceId], '合并后摘要', [input.previousCandidates[0].id]));
   });
   const status = await store.extractionStatus('legacy-merge', scope);
@@ -157,9 +157,11 @@ test('missing owner and unknown model usage stop manual extraction before making
   let calls = 0;
   const generate = async () => { calls++; return output(); };
   await assert.rejects(extractMemoryBatch('unknown-usage', scope, { generate }), /配置主人/);
-  const { recordUsage } = await import('../plugin/src/settings.mjs');
+  const { recordUsage, setBudget } = await import('../plugin/src/settings.mjs');
   await recordUsage(new Date(), null);
+  await setBudget(100);
   await assert.rejects(extract('unknown-usage', generate), /未知模型用量/);
   assert.equal(calls, 0);
   assert.equal((await store.extractionStatus('unknown-usage', scope)).pending, 1);
+  await setBudget(null);
 });

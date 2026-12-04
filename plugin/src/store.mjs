@@ -24,6 +24,19 @@ const MAX_AUTO_SNAPSHOTS = 20;
 const DEFAULT_MEMORY_TARGET = 160;
 const MEMORY_PROTECTION_DAYS = 7;
 const NARRATIVE_LEVELS = ['清晰', '较清楚', '模糊', '印象', '遗忘'];
+export const MEMORY_KINDS = ['fact', 'preference', 'event', 'plan', 'relation'];
+
+export function normalizeMemoryMetadata({ kind, tags } = {}) {
+  const normalizedKind = typeof kind === 'string' ? kind.trim() : '';
+  const normalizedTags = Array.isArray(tags)
+    ? [...new Set(tags.filter((tag) => typeof tag === 'string').map((tag) => tag.trim()).filter(Boolean))].slice(0, 6) : [];
+  return { ...(MEMORY_KINDS.includes(normalizedKind) ? { kind: normalizedKind } : {}),
+    ...(normalizedTags.length ? { tags: normalizedTags } : {}) };
+}
+
+function cardFields(card) {
+  return { who: card.who, event: card.event, feeling: card.feeling, ...normalizeMemoryMetadata(card) };
+}
 
 async function optionalRead(file) {
   try {
@@ -252,7 +265,7 @@ async function modelCardsFor(id, { groups, flags }) {
       const key = scope + ':' + anchor.id;
       const { id: candidateId, who, event, feeling, importance } = candidate;
       const existing = cards.get(key) || [];
-      existing.push({ candidateId, who, event, feeling, importance });
+      existing.push({ candidateId, who, event, feeling, importance, ...normalizeMemoryMetadata(candidate) });
       cards.set(key, existing);
     }
   }
@@ -295,7 +308,9 @@ async function extractionStatusInternal(id, scope, limit = 10, now = Date.now())
   const todayChars = storedTodayCandidates.reduce((sum, candidate) => sum + memoryCandidateChars(candidate), 0);
   const pending = rows.filter((row) => !done.has(row.id) && (typeof row.incoming === 'string' || typeof row.reply === 'string'));
   const batch = pending.slice(0, limit).map(sourceRecord);
-  return { scope, pending: pending.length, processed: done.size, firstPendingAt: pending[0]?.at ?? null, lastProcessedAt: transactions.at(-1)?.at ?? null, todayChars, batch,
+  const pendingTimes = pending.map((row) => row.at).filter((at) => Number.isFinite(Date.parse(at))).sort((a, b) => Date.parse(a) - Date.parse(b));
+  const pendingSummary = { scope, pending: pending.length, firstPendingAt: pendingTimes[0] ?? null, lastPendingAt: pendingTimes.at(-1) ?? null };
+  return { ...pendingSummary, pendingSummary, processed: done.size, lastProcessedAt: transactions.at(-1)?.at ?? null, todayChars, batch,
     revision: createHash('sha256').update(JSON.stringify(batch)).digest('hex'),
     todayCandidates, summaryRevision: createHash('sha256').update(JSON.stringify(storedTodayCandidates.map((candidate) => ({ ...candidate,
       shareRevoked: revoked.has(candidate.id) || (candidate.ancestorCandidateIds || []).some((ancestorId) => revoked.has(ancestorId)),
@@ -318,7 +333,10 @@ async function extractionScheduleInternal(id, scope) {
   }
   return { scope, firstPendingAt: typeof found?.firstPendingAt === 'string' ? found.firstPendingAt : null,
     lastProcessedAt: typeof found?.lastProcessedAt === 'string' ? found.lastProcessedAt : null,
-    lastFailureAt: typeof found?.lastFailureAt === 'string' ? found.lastFailureAt : null };
+    lastFailureAt: typeof found?.lastFailureAt === 'string' ? found.lastFailureAt : null,
+    lastAttemptAt: typeof found?.lastAttemptAt === 'string' ? found.lastAttemptAt : null,
+    error: typeof found?.error === 'string' ? found.error : null,
+    attempts: Number.isSafeInteger(found?.attempts) && found.attempts >= 0 ? found.attempts : 0 };
 }
 
 async function setExtractionScheduleInternal(id, scope, patch) {
@@ -326,6 +344,9 @@ async function setExtractionScheduleInternal(id, scope, patch) {
   const next = { scope, firstPendingAt: patch.firstPendingAt === undefined ? current.firstPendingAt : patch.firstPendingAt,
     lastProcessedAt: patch.lastProcessedAt === undefined ? current.lastProcessedAt : patch.lastProcessedAt,
     lastFailureAt: patch.lastFailureAt === undefined ? current.lastFailureAt : patch.lastFailureAt,
+    lastAttemptAt: patch.lastAttemptAt === undefined ? current.lastAttemptAt : patch.lastAttemptAt,
+    error: patch.error === undefined ? current.error : patch.error,
+    attempts: patch.attempts === undefined ? current.attempts : patch.attempts,
     at: new Date().toISOString() };
   await appendFile(join(roleDir(id), 'memory-extraction-schedule.jsonl'), JSON.stringify(next) + '\n', { mode: 0o600 });
   return next;
@@ -375,7 +396,7 @@ async function commitExtractionInternal(id, scope, sourceIds, candidates, revisi
         new Set(item.sourceIds).size !== item.sourceIds.length || ![1, 2, 3].includes(item.importance)) throw new Error('候选记忆来源或重要度无效。');
     const parents = parentIds.map((parentId) => previous.find((candidate) => candidate.id === parentId));
     const linked = [...new Set([...item.sourceIds, ...parents.flatMap((candidate) => candidate.sourceIds)])];
-    const result = { id: randomUUID(), sourceIds: linked, importance: item.importance,
+    const result = { id: randomUUID(), sourceIds: linked, importance: item.importance, ...normalizeMemoryMetadata(item),
       ...(parents.length ? { previousCandidateIds: parentIds, ancestorCandidateIds: [...new Set(parents.flatMap((candidate) => [candidate.id, ...(candidate.ancestorCandidateIds || [])]))] } : {}) };
     for (const field of ['who', 'event', 'feeling']) {
       if (typeof item[field] !== 'string' || item[field].length > 500) throw new Error('候选记忆字段无效。');
@@ -431,7 +452,8 @@ async function memoryCards(id) {
 
 // A transaction is one line so an interrupted write cannot apply part of a compaction.
 async function memoryCompressionStates(id) {
-  const raw = await optionalRead(join(roleDir(id), 'memory-compression.jsonl'));
+  const raw = (await Promise.all(['memory-compression.jsonl', 'narrative-compressions.jsonl']
+    .map((file) => optionalRead(join(roleDir(id), file))))).filter(Boolean).join('\n');
   const states = new Map();
   for (const line of raw?.split('\n').filter(Boolean) ?? []) {
     let transaction;
@@ -459,6 +481,8 @@ async function updateMemoryCard(id, scope, memoryId, fields) {
     card[name] = value.trim();
   }
   const previous = (await memoryCards(id)).get(scope + ':' + memoryId);
+  Object.assign(card, normalizeMemoryMetadata({ kind: fields.kind === undefined ? previous?.kind : fields.kind,
+    tags: fields.tags === undefined ? previous?.tags : fields.tags }));
   const importance = fields.importance ?? previous?.importance ?? 1;
   if (![1, 2, 3].includes(importance)) throw new Error('记忆重要程度无效。');
   card.importance = importance;
@@ -474,8 +498,9 @@ async function reinforcementFor(id) {
     const key = update.scope + ':' + update.memoryId;
     const current = flags.get(key) || {};
     if (update.action === 'pin') current.pinned = update.enabled === true;
-    else if (update.action === 'boost') current.boostedAt = update.at;
+    else if (update.action === 'boost') { current.boostedAt = update.at; current.reinforcedCount = (current.reinforcedCount || 0) + 1; }
     else current.reinforced = update.enabled === true;
+    if (update.at) current.updatedAt = update.at;
     flags.set(key, current);
   }
   const archived = await optionalRead(join(roleDir(id), 'memory-archive.jsonl'));
@@ -484,6 +509,17 @@ async function reinforcementFor(id) {
     const key = update.scope + ':' + update.memoryId;
     const state = flags.get(key) || {};
     state.archived = update.enabled === true;
+    if (update.at) state.updatedAt = update.at;
+    flags.set(key, state);
+  }
+  const stateRaw = await optionalRead(join(roleDir(id), 'memory-state.jsonl'));
+  for (const line of stateRaw?.split('\n').filter(Boolean) ?? []) {
+    const update = JSON.parse(line), key = update.scope + ':' + update.memoryId;
+    const state = flags.get(key) || {};
+    for (const field of ['archived', 'pinned', 'reinforced']) if (typeof update[field] === 'boolean') state[field] = update[field];
+    if (Number.isSafeInteger(update.reinforcedCount) && update.reinforcedCount >= 0) state.reinforcedCount = update.reinforcedCount;
+    if (typeof update.boostedAt === 'string') state.boostedAt = update.boostedAt;
+    state.updatedAt = update.updatedAt || update.at || state.updatedAt;
     flags.set(key, state);
   }
   return flags;
@@ -493,7 +529,8 @@ function memoryStatus(row, state = {}, now = Date.now(), card = null, compressio
   const origin = Math.max(Date.parse(row.at) || 0, Date.parse(state.boostedAt) || 0);
   const age = Math.max(0, (now - origin) / 86_400_000);
   const importance = [1, 2, 3].includes(card?.importance) ? card.importance : 1;
-  const weight = state.pinned || state.reinforced ? 100 : Math.max(0, Math.round(100 * (1 - age / (60 * importance))));
+  const lifetime = ['fact', 'preference', 'relation'].includes(card?.kind) ? 180 : 60;
+  const weight = state.pinned || state.reinforced ? 100 : Math.max(0, Math.round(100 * (1 - age / (lifetime * importance))));
   const timeLevel = weight >= 80 ? 0 : weight >= 60 ? 1 : weight >= 40 ? 2 : weight > 0 ? 3 : 4;
   const lastBoost = Date.parse(state.boostedAt) || 0;
   const compressedLevel = (Date.parse(compression?.at) || 0) >= lastBoost ? compression?.level || 0 : 0;
@@ -514,20 +551,129 @@ async function listMemoryPage(id, { scope = '', search = '', offset = 0, limit =
     throw new Error('记忆分页参数无效。');
   }
   const inventory = await memoryInventory(id);
-  const { flags, cards, compression, groups } = inventory;
-  const modelCards = await modelCardsFor(id, inventory);
-  const now = Date.now();
+  const { groups } = inventory;
   const scopeCounts = Object.fromEntries(groups.map(({ scope: name, rows }) => [name, rows.length]));
   const query = search.trim().toLocaleLowerCase();
-  const records = groups.filter(({ scope: name }) => !scope || name === scope).flatMap(({ scope: name, rows }) => rows.map((row) => {
-    const key = name + ':' + row.id, card = cards.get(key) || null;
-    return { ...row, scope: name, card, modelCards: modelCards.get(key) || [],
-      ...memoryStatus(row, flags.get(key), now, card, compression.get(key)) };
-  })).filter((row) => !query || [row.note, row.incoming, row.reply, row.card?.who, row.card?.event, row.card?.feeling,
-    ...row.modelCards.flatMap(({ who, event, feeling }) => [who, event, feeling])]
+  const records = (await memoryItems(id, inventory, Date.now())).filter((row) => !scope || row.scope === scope)
+    .filter((row) => !query || [row.note, row.incoming, row.reply, row.content, row.scope, row.who, row.event, row.feeling, ...row.tags,
+    ...row.modelCards.flatMap(({ who, event, feeling, tags = [] }) => [who, event, feeling, ...tags])]
     .some((text) => typeof text === 'string' && text.toLocaleLowerCase().includes(query)))
     .sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
   return { items: records.slice(offset, offset + limit), total: records.length, offset, limit, scopeCounts };
+}
+
+async function memoryItems(id, inventory, now) {
+  const { flags, cards, compression, groups } = inventory;
+  const transactions = await extractionTransactions(id), models = await modelCardsFor(id, inventory);
+  const superseded = supersededCandidates(transactions), linked = new Map(), scanned = new Set();
+  for (const transaction of transactions) {
+    for (const sourceId of transaction.sourceIds || []) scanned.add(transaction.scope + ':' + sourceId);
+    for (const candidate of transaction.candidates || []) {
+      for (const sourceId of candidate.sourceIds || []) {
+        const key = transaction.scope + ':' + sourceId, entries = linked.get(key) || [];
+        entries.push({ ...candidate, at: transaction.at }); linked.set(key, entries);
+      }
+    }
+  }
+  return groups.flatMap(({ scope, rows }) => rows.map((row) => {
+    const key = scope + ':' + row.id, card = cards.get(key) || null, modelCards = models.get(key) || [];
+    const candidates = linked.get(key) || [], active = candidates.filter((candidate) => !superseded.has(candidate.id));
+    const effective = card || modelCards[0] || active[0];
+    const status = memoryStatus(row, flags.get(key), now, effective, compression.get(key));
+    const metadata = normalizeMemoryMetadata(effective || {});
+    const state = flags.get(key) || {};
+    const updates = [row.at, row.updatedAt, card?.at, state.updatedAt, state.boostedAt, compression.get(key)?.at, ...candidates.map((candidate) => candidate.at)]
+      .filter((at) => Number.isFinite(Date.parse(at))).sort((a, b) => Date.parse(b) - Date.parse(a));
+    return { ...row, scope, card, modelCards, ...status, who: effective?.who || '', event: effective?.event || '', feeling: effective?.feeling || '',
+      kind: metadata.kind || null, tags: metadata.tags || [], warmth: Math.min(status.weight, [100, 79, 59, 39, 0][status.clarityLevel]),
+      updatedAt: updates[0] || null,
+      extractionState: card || scope === 'shared' || (typeof row.incoming !== 'string' && typeof row.reply !== 'string') ? 'manual'
+        : active.length ? 'card' : scanned.has(key) ? 'scanned' : 'pending',
+      linkedCandidateIds: [...new Set(candidates.map((candidate) => candidate.id))] };
+  }));
+}
+
+async function extractionScopeSummariesInternal(id) {
+  const { groups } = await memoryInventory(id);
+  const scopes = [];
+  for (const { scope } of groups) {
+    if (scope === 'shared') continue;
+    const status = await extractionStatusInternal(id, scope);
+    scopes.push({ ...status.pendingSummary, processed: status.processed,
+      lastProcessedAt: status.lastProcessedAt, schedule: await extractionScheduleInternal(id, scope) });
+  }
+  return scopes;
+}
+
+async function memoryCloudInternal(id, { scope = '', range = 'all', q = '', now = Date.now() } = {}) {
+  if (typeof scope !== 'string' || (scope && !scopePattern.test(scope))) throw new Error('记忆范围无效。');
+  if (!['7d', '30d', 'all'].includes(range) || typeof q !== 'string' || q.length > 200 || !Number.isFinite(now)) throw new Error('记忆云查询无效。');
+  const inventory = await memoryInventory(id), items = await memoryItems(id, inventory, now);
+  const query = q.trim().toLocaleLowerCase(), since = range === 'all' ? -Infinity : now - (range === '7d' ? 7 : 30) * 86_400_000;
+  const nodes = [], clusters = new Map(), byKind = Object.fromEntries(MEMORY_KINDS.map((kind) => [kind, 0])), scopes = {};
+  for (const row of items) {
+    const { who, event, feeling } = row;
+    const content = [row.note, row.incoming, row.reply, row.content].filter((value) => typeof value === 'string').join('\n');
+    if ((scope && row.scope !== scope) || (Date.parse(row.at) || 0) < since ||
+        (query && ![who, event, feeling, ...row.tags, content, row.scope].some((value) => value.toLocaleLowerCase().includes(query)))) continue;
+    const clusterKey = row.tags.length ? 'tag:' + row.tags[0] : who ? 'who:' + who : row.kind ? 'kind:' + row.kind : 'scope:' + row.scope;
+    const key = row.scope + ':' + row.id, state = inventory.flags.get(key) || {};
+    nodes.push({ id: key, scope: row.scope, title: (event || content || who || '记忆').slice(0, 100), who, event, feeling,
+      kind: row.kind, tags: row.tags, importance: row.importance, warmth: row.warmth, archived: row.archived, pinned: row.pinned,
+      reinforcedCount: state.reinforcedCount || (state.reinforced ? 1 : 0), extractionState: row.extractionState,
+      createdAt: row.at || null, updatedAt: row.updatedAt, clusterKey });
+    const cluster = clusters.get(clusterKey) || { key: clusterKey, label: clusterKey.slice(clusterKey.indexOf(':') + 1), count: 0, kind: clusterKey.split(':')[0] };
+    cluster.count++; clusters.set(clusterKey, cluster);
+    if (row.kind) byKind[row.kind]++;
+    scopes[row.scope] = (scopes[row.scope] || 0) + 1;
+  }
+  const nodeIds = new Set(nodes.map((node) => node.id)), edges = [], seen = new Set();
+  function edge(source, target, type, weight = 1) {
+    if (source === target || !nodeIds.has(source) || !nodeIds.has(target)) return;
+    const pair = [source, target].sort(), key = JSON.stringify([type, ...pair]);
+    if (seen.has(key)) return;
+    seen.add(key); edges.push({ source: pair[0], target: pair[1], type, weight });
+  }
+  // A bounded chain retains connectivity even for very large source/tag groups.
+  function connect(ids, type, weight = 1) {
+    const members = [...new Set(ids)].filter((key) => nodeIds.has(key));
+    for (let index = 1; index < members.length; index++) edge(members[index - 1], members[index], type, weight);
+  }
+  const transactions = await extractionTransactions(id), candidates = new Map();
+  for (const transaction of transactions) {
+    connect((transaction.sourceIds || []).map((sourceId) => transaction.scope + ':' + sourceId), 'source');
+    for (const candidate of transaction.candidates || []) {
+      candidates.set(candidate.id, { scope: transaction.scope, candidate });
+      connect((candidate.sourceIds || []).map((sourceId) => transaction.scope + ':' + sourceId), 'source');
+    }
+  }
+  for (const { scope: origin, candidate } of candidates.values()) {
+    for (const parentId of new Set([...(candidate.previousCandidateIds || []), ...(candidate.ancestorCandidateIds || [])])) {
+      const parent = candidates.get(parentId);
+      if (parent) connect([...(candidate.sourceIds || []).map((sourceId) => origin + ':' + sourceId),
+        ...(parent.candidate.sourceIds || []).map((sourceId) => parent.scope + ':' + sourceId)], 'lineage');
+    }
+  }
+  const relations = await optionalRead(join(roleDir(id), 'narrative-compressions.jsonl'));
+  for (const line of relations?.split('\n').filter(Boolean) || []) {
+    const relation = JSON.parse(line);
+    for (const item of relation.changes || [relation]) {
+      const origin = item.scope || relation.scope;
+      connect([...(item.sourceIds || []), ...(item.relatedMemoryIds || []), item.memoryId, item.targetId]
+        .filter((value) => typeof value === 'string').map((value) => value.includes(':') ? value : origin + ':' + value), 'lineage');
+    }
+  }
+  for (const row of items) connect([row.id, ...(row.relatedMemoryIds || [])]
+    .map((value) => value.includes(':') ? value : row.scope + ':' + value), 'lineage');
+  const tagGroups = new Map();
+  for (const node of nodes) for (const value of [...node.tags.map((tag) => 'tag:' + tag), ...(node.who ? ['who:' + node.who] : [])]) {
+    const members = tagGroups.get(value) || []; members.push(node.id); tagGroups.set(value, members);
+  }
+  for (const members of tagGroups.values()) connect(members, 'tag', 0.5);
+  const archived = nodes.filter((node) => node.archived).length;
+  return { ok: true, generatedAt: now, stats: { total: nodes.length, active: nodes.length - archived, archived,
+    pinned: nodes.filter((node) => node.pinned).length, byKind, scopes }, nodes, edges,
+    clusters: [...clusters.values()].sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)).slice(0, 50) };
 }
 
 async function listMemoryItems(id) {
@@ -625,7 +771,7 @@ async function narrativeInventory(id, now = Date.now()) {
   const modelCards = await modelCardsFor(id, inventory);
   return groups.flatMap(({ scope, rows }) => rows.map((row) => {
     const key = scope + ':' + row.id, state = flags.get(key) || {}, card = cards.get(key);
-    const status = memoryStatus(row, state, now, card, compression.get(key));
+    const status = memoryStatus(row, state, now, card || modelCards.get(key)?.[0], compression.get(key));
     const text = status.archived ? '' : narrativeText(row, card, status.clarityLevel, modelCards.get(key));
     return { characterId: id, scope, memoryId: row.id, version: 1, at: row.at,
       ...status, text, chars: Array.from(text).length };
@@ -774,7 +920,7 @@ async function readMemory(id, scope, { limit = 10, maxDays = 30, now = Date.now(
   const selected = new Set([...priority, ...recent]);
   return records.filter((row) => selected.has(row)).map((row) => {
     const card = cards.get(scope + ':' + row.id);
-    return card ? { ...row, card: { who: card.who, event: card.event, feeling: card.feeling } } : row;
+    return card ? { ...row, card: cardFields(card) } : row;
   });
 }
 
@@ -902,6 +1048,8 @@ export const updateMemoryWeightStored = (...args) => withStorage(() => updateMem
 export const updateMemoryArchiveStored = (...args) => withStorage(() => updateMemoryArchive(...args));
 export const updateMemoryCardStored = (...args) => withStorage(() => updateMemoryCard(...args));
 export const extractionStatus = (...args) => withStorage(() => extractionStatusInternal(...args));
+export const extractionScopeSummaries = (...args) => withStorage(() => extractionScopeSummariesInternal(...args));
+export const memoryCloud = (...args) => withStorage(() => memoryCloudInternal(...args));
 export const commitExtraction = (...args) => withStorage(() => commitExtractionInternal(...args));
 export const extractionSchedule = (...args) => withStorage(() => extractionScheduleInternal(...args));
 export const setExtractionSchedule = (...args) => withStorage(() => setExtractionScheduleInternal(...args));

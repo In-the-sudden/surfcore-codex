@@ -29,7 +29,7 @@ function isRecalled(row) {
 }
 
 function belongsToConversation(row, kind, contact, selfId) {
-  if (row?.message_type !== kind || !accountId(row.user_id)) return false;
+  if ((row?.message_type != null && row.message_type !== kind) || !accountId(row?.user_id)) return false;
   if (row.self_id != null && accountId(row.self_id) !== selfId) return false;
   if (kind === 'group') return accountId(row.group_id) === contact;
   if ((row.sub_type != null && row.sub_type !== 'friend') || accountId(row.group_id) || accountId(row.sender?.group_id)) return false;
@@ -99,7 +99,7 @@ export function createConversationReader(incoming, oneBotAction) {
   const senderId = accountId(incoming.senderId);
   const isGroup = kind === 'group';
   const validScope = Boolean(contact && selfId && senderId && senderId !== selfId &&
-    (isGroup || (kind === 'private' && contact === senderId && (subType == null || subType === 'friend'))));
+    (isGroup || (kind === 'private' && !incoming.privateGroup && contact === senderId && (subType == null || subType === 'friend'))));
   const belongs = (row) => belongsToConversation(row, kind, contact, selfId);
 
   return async (request) => {

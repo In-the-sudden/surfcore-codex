@@ -42,6 +42,7 @@ function applyTheme(choice) {
   for (const btn of document.querySelectorAll('.theme-btn')) {
     btn.classList.toggle('is-active', btn.dataset.theme === choice);
   }
+  window.SurfCoreCloud?.refresh();
 }
 function savedTheme() {
   try { return localStorage.getItem('surfcore-theme') || 'system'; } catch { return 'system'; }
@@ -84,6 +85,14 @@ function showTab(name) {
   $('crumb-title').textContent = TABS[target][0];
   $('crumb-sub').textContent = TABS[target][1];
   try { history.replaceState(null, '', '#tab=' + target); } catch {}
+  if (target === 'memory') {
+    const activeSub = document.querySelector('[data-subtabs="memory"] .subtab.is-active')?.dataset.sub;
+    if (activeSub === 'graph') window.SurfCoreCloud?.activate();
+    else window.SurfCoreCloud?.deactivate();
+    if (activeSub === 'extraction') void loadExtractionSummary();
+  } else {
+    window.SurfCoreCloud?.deactivate();
+  }
 }
 function showSubtab(group, sub) {
   const bar = document.querySelector('[data-subtabs="' + group + '"]');
@@ -94,7 +103,9 @@ function showSubtab(group, sub) {
     panel.hidden = panel.dataset.subpanel !== group + ':' + sub;
   }
   if (group === 'memory' && sub === 'diary') void loadDiary().catch((error) => status(error.message, true));
-  if (group === 'memory' && sub === 'extraction') void loadExtraction();
+  if (group === 'memory' && sub === 'extraction') { void loadExtraction(); void loadExtractionSummary(); }
+  if (group === 'memory' && sub === 'graph') window.SurfCoreCloud?.activate();
+  else if (group === 'memory') window.SurfCoreCloud?.deactivate();
   if (group === 'expression' && sub === 'songs') void updateVoiceCacheStatus();
 }
 for (const btn of document.querySelectorAll('.sl-nav-item')) {
@@ -233,6 +244,9 @@ function voiceReset() {
   if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = undefined; }
 }
 
+const KIND_LABELS = { fact: '事实', preference: '偏好', event: '事件', plan: '计划', relation: '关系' };
+const EXTRACTION_LABELS = { manual: '手动/手记', card: '模型提炼', scanned: '已扫描无新事件', pending: '待提炼' };
+
 function renderMemories() {
   const rows = memories;
   $('memories').replaceChildren();
@@ -247,9 +261,24 @@ function renderMemories() {
     card.className = 'memory';
     const head = document.createElement('div');
     head.className = 'memory-head';
+    const metaGroup = document.createElement('div');
+    metaGroup.className = 'tag-row';
     const meta = document.createElement('span');
     meta.className = 'badge';
     meta.textContent = row.scope + ' · ' + new Date(row.at).toLocaleString('zh-CN');
+    metaGroup.append(meta);
+    if (row.kind && KIND_LABELS[row.kind]) {
+      const k = document.createElement('span');
+      k.className = 'badge kind-' + row.kind;
+      k.textContent = KIND_LABELS[row.kind];
+      metaGroup.append(k);
+    }
+    if (row.extractionState && EXTRACTION_LABELS[row.extractionState]) {
+      const st = document.createElement('span');
+      st.className = 'badge state-' + row.extractionState;
+      st.textContent = EXTRACTION_LABELS[row.extractionState];
+      metaGroup.append(st);
+    }
     const controls = document.createElement('div');
     controls.className = 'actions';
     const boost = document.createElement('button');
@@ -329,6 +358,17 @@ function renderMemories() {
     importance.value = String(cardFields?.importance ?? row.importance);
     importanceLabel.append(importance);
     form.append(importanceLabel);
+    const kindLabel = document.createElement('label'), kindSelect = document.createElement('select');
+    kindLabel.textContent = '记忆类型'; kindSelect.name = 'kind';
+    options(kindSelect, { '': '默认', fact: '事实 (fact · 长效)', preference: '偏好 (preference · 长效)', event: '事件 (event)', plan: '计划 (plan)', relation: '关系 (relation · 长效)' });
+    kindSelect.value = cardFields?.kind || row.kind || '';
+    kindLabel.append(kindSelect);
+    form.append(kindLabel);
+    const tagsLabel = document.createElement('label'), tagsInput = document.createElement('input');
+    tagsLabel.textContent = '主题标签（逗号分隔）'; tagsInput.name = 'tags'; tagsInput.maxLength = 200;
+    tagsInput.value = (cardFields?.tags || row.tags || []).join(', ');
+    tagsLabel.append(tagsInput);
+    form.append(tagsLabel);
     const save = document.createElement('button');
     save.textContent = '保存记忆卡';
     form.append(save);
@@ -337,12 +377,25 @@ function renderMemories() {
       action(save, async () => {
         const card = Object.fromEntries(new FormData(form));
         card.importance = Number(card.importance);
+        if (!card.kind) delete card.kind;
+        card.tags = String(card.tags || '').split(/[,，、\s]+/).map((t) => t.trim()).filter(Boolean);
         await api('memory/card', 'POST', { characterId: $('character').value, scope: row.scope, memoryId: row.id, card });
         await loadMemories();
       });
     };
     details.append(form);
-    head.append(meta, controls);
+    if ((row.tags || []).length) {
+      const chipRow = document.createElement('div');
+      chipRow.className = 'tag-row';
+      for (const tag of row.tags) {
+        const chip = document.createElement('span');
+        chip.className = 'tag-chip';
+        chip.textContent = '#' + tag;
+        chipRow.append(chip);
+      }
+      body.append(chipRow);
+    }
+    head.append(metaGroup, controls);
     card.append(head, body, weight, details);
     $('memories').append(card);
   }
@@ -444,6 +497,40 @@ function renderExtraction(data) {
   updateMemoryControls();
 }
 
+async function loadExtractionSummary() {
+  const role = $('character').value;
+  if (!role || !$('extraction-summary-status')) return;
+  try {
+    const summary = await api('memory/extraction-summary?characterId=' + encodeURIComponent(role));
+    if (role !== $('character').value) return;
+    $('extraction-run-all').disabled = extractionBusy || modelBusy || summary.pending === 0;
+    $('extraction-summary-status').textContent = summary.pending
+      ? '全部会话合计待提炼 ' + summary.pending + ' 条（覆盖 ' + summary.scopes.length + ' 个范围）'
+      : '全部会话的聊天记录均已扫描/提炼完成。';
+    const host = $('extraction-summary-list');
+    host.replaceChildren();
+    for (const item of summary.scopes) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'extract-scope-pill';
+      const left = document.createElement('span');
+      left.textContent = item.scope;
+      const right = document.createElement('span');
+      right.className = 'badge state-pending';
+      right.textContent = '待提炼 ' + item.pending + ' 条';
+      btn.append(left, right);
+      btn.onclick = () => {
+        $('scope').value = item.scope;
+        memoryOffset = 0;
+        void loadMemories();
+      };
+      host.append(btn);
+    }
+  } catch (error) {
+    if ($('extraction-summary-status')) $('extraction-summary-status').textContent = '汇总读取失败：' + error.message;
+  }
+}
+
 async function loadExtraction({ refresh = false } = {}) {
   const version = ++extractionGeneration, role = $('character').value, scope = $('scope').value;
   if (!refresh) {
@@ -503,9 +590,10 @@ async function loadMemories() {
     $('narrative-target').value = Math.floor((narrative.policy.maxChars || narrative.policy.warnChars) * 0.8);
   }
   updateMemoryControls();
-  if ($('extraction-details').open) await loadExtraction();
+  if ($('extraction-details').open) { void loadExtraction(); void loadExtractionSummary(); }
   $('memory-recall').hidden = true;
   renderMemories();
+  void window.SurfCoreCloud?.refresh();
 }
 
 async function loadCharacter() {
@@ -725,6 +813,20 @@ $('extraction-details').ontoggle = () => { if ($('extraction-details').open) loa
 setInterval(() => {
   if ($('extraction-details').open && $('scope').value && !extractionBusy) void loadExtraction({ refresh: true });
 }, 5_000);
+$('extraction-summary-refresh').onclick = () => action($('extraction-summary-refresh'), loadExtractionSummary);
+$('extraction-run-all').onclick = () => action($('extraction-run-all'), async () => {
+  const characterId = $('character').value;
+  extractionBusy = true; updateMemoryControls();
+  $('extraction-summary-status').textContent = '正在批量提炼全部待处理会话…';
+  try {
+    const result = await api('memory/extraction/run-all', 'POST', { characterId });
+    await Promise.all([loadMemories(), loadExtractionSummary()]);
+    status('批量提炼完成：处理 ' + result.processedScopes + ' 个范围，扫描 ' + result.scanned + ' 条，生成 ' + result.created + ' 张卡片。');
+  } finally {
+    extractionBusy = false; updateMemoryControls();
+  }
+});
+
 $('extraction-run').onclick = () => action($('extraction-run'), async () => {
   const characterId = $('character').value, scope = $('scope').value;
   ++extractionGeneration;
@@ -1132,6 +1234,15 @@ $('quick-continue-qq').onclick = async () => {
     $('quick-continue-qq').disabled = false;
     if (typeof window.refreshQQ === 'function') void window.refreshQQ();
   }
+};
+
+window.surfcorePanel = {
+  api,
+  status,
+  action,
+  refreshMemories: loadMemories,
+  characterId: () => $('character').value,
+  scopeValue: () => $('scope').value,
 };
 
 $('quick-stop-all').onclick = async () => {

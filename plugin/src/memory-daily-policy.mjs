@@ -1,5 +1,10 @@
 const DAY_MS = 86_400_000;
 export const MEMORY_INTERVAL_MS = 2 * 60 * 60 * 1000;
+export const QUIET_INTERVAL_MS = 15 * 60 * 1000;
+
+export function retryBackoffMs(attempts = 0) {
+  return [5 * 60_000, 15 * 60_000, 60 * 60_000][Math.min(2, Math.max(0, Math.trunc(attempts) || 0))];
+}
 const dateFormatter = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Hong_Kong', year: 'numeric', month: '2-digit', day: '2-digit',
 });
@@ -48,12 +53,14 @@ export function dailyMemoryLimit({ scope, owner, activeDays, today }) {
   return { limit, base, maximum, streak, inactiveDays };
 }
 
-export function memoryProcessingDue({ firstPendingAt, lastProcessedAt = null, now }) {
-  const first = Date.parse(firstPendingAt);
-  const current = typeof now === 'number' ? now : Date.parse(now);
-  const last = lastProcessedAt === null ? null : Date.parse(lastProcessedAt);
-  if (!Number.isFinite(first) || !Number.isFinite(current) || (last !== null && !Number.isFinite(last))) throw new Error('记忆调度时间无效。');
-  const dueAt = last === null ? first + MEMORY_INTERVAL_MS : Math.max(first, last + MEMORY_INTERVAL_MS);
+export function memoryProcessingDue({ firstPendingAt, lastPendingAt = null, lastProcessedAt = null, now }) {
+  const time = (value) => typeof value === 'number' ? value : Date.parse(value);
+  const first = time(firstPendingAt), current = time(now);
+  const last = lastProcessedAt === null ? null : time(lastProcessedAt);
+  const pending = lastPendingAt === null ? null : time(lastPendingAt);
+  if (![first, current, ...[last, pending].filter((value) => value !== null)].every(Number.isFinite)) throw new Error('记忆调度时间无效。');
+  const readyAt = pending === null ? (last === null ? first + MEMORY_INTERVAL_MS : first) : pending + QUIET_INTERVAL_MS;
+  const dueAt = Math.max(readyAt, last === null ? 0 : last + MEMORY_INTERVAL_MS);
   return { due: current >= dueAt, dueAt: new Date(dueAt).toISOString() };
 }
 

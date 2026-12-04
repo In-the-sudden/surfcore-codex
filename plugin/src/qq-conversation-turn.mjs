@@ -18,7 +18,7 @@ function operationText(result) {
 
 export async function runConversationTurn({
   generate, generation, incoming, scope, resolved, readConversation, resolveMedia,
-  stickerLibrary, canUseTools, current, onError,
+  stickerLibrary, canUseTools, current, onError, preloadQuote = false, conversationToolsEnabled = true,
 }) {
   const roleId = generation.role.id;
   const mediaImages = [...resolved.images];
@@ -26,8 +26,8 @@ export async function runConversationTurn({
   const context = {};
   const used = new Set();
   let canManage = Boolean(stickerLibrary);
-  let canReadQuote = Boolean(readConversation && incoming.quotedMessageId);
-  let canReadHistory = Boolean(readConversation);
+  let canReadQuote = Boolean(readConversation && incoming.quotedMessageId && (conversationToolsEnabled || preloadQuote));
+  let canReadHistory = Boolean(readConversation && conversationToolsEnabled);
   const listStickers = async () => {
     try { return stickerLibrary ? await stickerLibrary.list(roleId, scope) : []; }
     catch (error) { canManage = false; onError(error); return []; }
@@ -49,6 +49,33 @@ export async function runConversationTurn({
     },
   });
 
+  const readQuote = async () => {
+    let result;
+    try { result = await readConversation(incoming, 'quoted'); }
+    catch { result = { text: '暂时无法读取当前会话引用的消息。' }; }
+    if (!await canUseTools()) return false;
+    canReadQuote = false;
+    used.add('quoted');
+    context.quotedMessage = result.text;
+    if (result.quotedMedia) {
+      const media = await resolveMedia(result.quotedMedia, {
+        attachmentOffset: mediaImages.length, stickerOffset: candidates.length,
+        maxImages: Math.max(0, maxImages - mediaImages.length),
+        maxTotalImageBytes: Math.max(0, maxImageBytes - mediaImages.reduce((sum, image) => sum + image.bytes.length, 0)),
+      });
+      if (!await canUseTools()) return false;
+      mediaImages.push(...media.images);
+      candidates.push(...(media.stickers ?? []));
+      context.quotedMessage = media.text;
+    }
+    return true;
+  };
+
+  if (preloadQuote && canReadQuote) {
+    if (!await canUseTools()) return null;
+    if (!await readQuote()) return null;
+  }
+
   for (let turn = 0; turn < 5; turn++) {
     if (!await canUseTools()) return null;
     const generated = await next();
@@ -63,27 +90,13 @@ export async function runConversationTurn({
         const offset = (page - 1) * maxStickerChoices;
         localOptions = library.filter(({ label }) => !query || label.toLowerCase().includes(query)).slice(offset, offset + maxStickerChoices);
         context.stickerLibrary = localOptions.length ? '本地收藏搜索结果见当前表情选项。' : '本地收藏没有找到符合条件的表情。';
-      } else if ((source === 'quoted' && canReadQuote) || (source === 'history' && canReadHistory)) {
+      } else if (source === 'quoted' && canReadQuote) {
+        if (!await readQuote()) return null;
+      } else if (source === 'history' && canReadHistory) {
         const result = await readConversation(incoming, source);
         if (!await canUseTools()) return null;
-        if (source === 'quoted') {
-          canReadQuote = false;
-          context.quotedMessage = result.text;
-          if (result.quotedMedia) {
-            const media = await resolveMedia(result.quotedMedia, {
-              attachmentOffset: mediaImages.length, stickerOffset: candidates.length,
-              maxImages: Math.max(0, maxImages - mediaImages.length),
-              maxTotalImageBytes: Math.max(0, maxImageBytes - mediaImages.reduce((sum, image) => sum + image.bytes.length, 0)),
-            });
-            if (!await canUseTools()) return null;
-            mediaImages.push(...media.images);
-            candidates.push(...(media.stickers ?? []));
-            context.quotedMessage = media.text;
-          }
-        } else {
-          canReadHistory = false;
-          context.conversationHistory = result.text;
-        }
+        canReadHistory = false;
+        context.conversationHistory = result.text;
       } else return finish(generated);
       used.add(source);
       continue;

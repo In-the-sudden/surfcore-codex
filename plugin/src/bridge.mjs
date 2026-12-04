@@ -4,7 +4,7 @@ import { withRoleStorageLock } from './role-storage.mjs';
 import { join } from 'node:path';
 import { MAX_IMAGE_BYTES, parseMediaSegments, resolveMessageMedia } from './qq-media.mjs';
 import { autoExtractMemory } from './memory-extraction.mjs';
-import { MEMORY_INTERVAL_MS } from './memory-daily-policy.mjs';
+import { MEMORY_INTERVAL_MS, retryBackoffMs } from './memory-daily-policy.mjs';
 import { readCharacterPreferences } from './settings.mjs';
 import { synthesize } from './voice.mjs';
 import { createGroupBurstCollector } from './group-burst.mjs';
@@ -182,7 +182,7 @@ function parseMessage(event, { owner, selfId, admins, groups, socialMode = false
     ...(Number.isSafeInteger(quoteId) && quoteId !== 0 && { quotedMessageId: quoteId }), atBot };
 }
 
-export function createMessageHandler({ owner, selfId, admins = [], groups = [], generate, deliver, prepareReplyVoice = null, chooseReplyFormat = null, resolveReplySong = null, audioCache = null, loadReplyFaces = null, sendReplyFace = null, readConversation = null, stickerLibrary = null, sendLocalSticker = null, groupBursts = false, imageDelayCompensation = true, imageReplyDelayMs = 3_000, resolveMedia = async (item) => ({ text: item.text.replace(/\[图片(\d+)\]/g, '[图片$1获取失败]').replaceAll('[语音]', '[语音转写不可用]').replaceAll('[视频]', '[视频未加载]'), images: [] }), autoExtract = null, simulated = false, persistUnread = false, record = true, social = { enabled: false }, askGroupConsent = false, shouldContinue = () => true, generationToken = () => 0, unreadStateFile = null, stateLock = withRoleStorageLock, scheduleTimer = setTimeout, cancelTimer = clearTimeout, waitMinMs = 5_000, onError = () => {}, onExtraction = () => {}, onGroupAuthorization = () => {} }) {
+export function createMessageHandler({ owner, selfId, admins = [], groups = [], generate, deliver, prepareReplyVoice = null, chooseReplyFormat = null, resolveReplySong = null, audioCache = null, loadReplyFaces = null, sendReplyFace = null, readConversation = null, preloadQuote = false, conversationToolsEnabled = true, stickerLibrary = null, sendLocalSticker = null, groupBursts = false, imageDelayCompensation = true, imageReplyDelayMs = 3_000, resolveMedia = async (item) => ({ text: item.text.replace(/\[图片(\d+)\]/g, '[图片$1获取失败]').replaceAll('[语音]', '[语音转写不可用]').replaceAll('[视频]', '[视频未加载]'), images: [] }), autoExtract = null, simulated = false, persistUnread = false, record = true, social = { enabled: false }, askGroupConsent = false, shouldContinue = () => true, generationToken = () => 0, unreadStateFile = null, stateLock = withRoleStorageLock, scheduleTimer = setTimeout, cancelTimer = clearTimeout, waitMinMs = 5_000, onError = () => {}, onExtraction = () => {}, onGroupAuthorization = () => {} }) {
   const withAudioCache = (work) => audioCache ? audioCache.run(work) : work();
   const seen = new Set();
   const unreadPool = new UnreadPool({ stateFile: !simulated && persistUnread && social.enabled && unreadStateFile ? unreadStateFile : null, lock: stateLock });
@@ -351,7 +351,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
       }).catch((error) => {
         onError(error);
         if (extractionTimers.get(timerKey) !== entry) return;
-        if (authorized()) arm(MEMORY_INTERVAL_MS);
+        if (authorized()) arm(retryBackoffMs());
         else extractionTimers.delete(timerKey);
       }).finally(() => extractionJobs.delete(job));
       extractionJobs.add(job);
@@ -412,6 +412,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
         if (!records.length) return null;
         incoming = records.at(-1);
         if (records.length > 1) incoming = { ...incoming,
+          quotedMessageId: incoming.quotedMessageId || [...records].reverse().find((item) => item.quotedMessageId)?.quotedMessageId,
           text: records.map(({ text }) => text).join('\n'), atBot: records.some(({ atBot }) => atBot) };
       }
       unread = unreadPool.unread(scope, { limit: 100 });
@@ -455,13 +456,35 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
     const mayUseTools = () => !simulated && (isGroup || isFriendConversation(incoming)) && toolsCurrent();
     // A role change or a bridge authorization change cancels work before a lookup, write, or send.
     const canUseTools = async () => toolsCurrent() && (await activeCharacter()).id === role.id && toolsCurrent();
-    const modelTurn = async (generation, resolved, library) =>
-      mayUseTools() && (readConversation || library) ? runConversationTurn({
+    const modelTurn = async (generation, resolved, library) => {
+      if (mayUseTools() && (readConversation || library)) return runConversationTurn({
         generate, generation, incoming, scope: stickerScope, resolved, readConversation, resolveMedia,
-        stickerLibrary: library,
+        stickerLibrary: library, preloadQuote, conversationToolsEnabled,
         canUseTools: async () => !generation.signal?.aborted && await canUseTools() && !generation.signal?.aborted,
         current: toolsCurrent, onError,
-      }) : { generated: await generate(generation), localOptions: [] };
+      });
+      if (preloadQuote && readConversation && incoming.quotedMessageId) {
+        if (!await canDeliver() || generation.signal?.aborted) return null;
+        let result;
+        try { result = await readConversation(incoming, 'quoted'); }
+        catch { result = { text: '暂时无法读取当前会话引用的消息。' }; }
+        if (!await canDeliver() || generation.signal?.aborted) return null;
+        let quotedMessage = result.text;
+        const mediaImages = [...generation.mediaImages];
+        if (result.quotedMedia) {
+          const media = await resolveMedia(result.quotedMedia, {
+            attachmentOffset: mediaImages.length, stickerOffset: (resolved.stickers ?? []).length,
+            maxImages: Math.max(0, 4 - mediaImages.length),
+            maxTotalImageBytes: Math.max(0, 8 * 1024 * 1024 - mediaImages.reduce((sum, image) => sum + image.bytes.length, 0)),
+          });
+          if (!await canDeliver() || generation.signal?.aborted) return null;
+          quotedMessage = media.text;
+          mediaImages.push(...media.images);
+        }
+        generation = { ...generation, message: JSON.stringify({ currentMessage: generation.message, quotedMessage }), mediaImages };
+      }
+      return { generated: await generate(generation), localOptions: [], modelMessage: generation.message, mediaImages: generation.mediaImages };
+    };
 
     let initialReply = '';
     const canStage = imageDelayCompensation && (!isGroup || autonomous) &&
@@ -706,7 +729,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
     queued += 1;
     if (bursts && social.enabled && groupAuthorized && incoming.kind === 'group') {
       const mergeable = event.message.every((segment) =>
-        segment.type === 'text' || (segment.type === 'at' && String(segment.data?.qq) === selfId));
+        segment.type === 'text' || segment.type === 'reply' || (segment.type === 'at' && String(segment.data?.qq) === selfId));
       return bursts.add(incoming, { mergeable, context: { token, authGeneration } }).finally(() => { queued -= 1; });
     }
     return enqueue(async () => {
@@ -820,7 +843,9 @@ export async function startOneBot({ owner, selfId, admins = [], groups = [], wsU
   }
 
   if (signal?.aborted) return;
+  const enablePreloadQuote = true;
   const handle = createMessageHandler({ owner, selfId, admins, groups, generate, autoExtract: send ? autoExtractMemory : null, social, record: send, persistUnread: send,
+    preloadQuote: enablePreloadQuote, conversationToolsEnabled: Boolean(send && autonomousMedia),
     groupBursts: autonomousMedia, imageDelayCompensation,
     audioCache: send && autonomousMedia ? voiceCache : null,
     onExtraction: (scope, result) => onEvent({ type: 'memory-compressed', scope, processed: result.processed }),
@@ -836,8 +861,10 @@ export async function startOneBot({ owner, selfId, admins = [], groups = [], wsU
       onEvent({ type: 'sent', kind, contact, format: 'face' });
     } : null,
     resolveMedia: (incoming, options) => resolveMessageMedia(incoming, oneBotAction, options),
-    readConversation: send && autonomousMedia ? (incoming, source) =>
-      createConversationReader({ ...incoming, selfId }, oneBotAction)(source) : null,
+    readConversation: enablePreloadQuote || (send && autonomousMedia) ? (incoming, source) =>
+      source === 'quoted' || (send && autonomousMedia)
+        ? createConversationReader({ ...incoming, selfId }, oneBotAction)(source)
+        : { text: '聊天记录读取未启用。' } : null,
     stickerLibrary: send && autonomousMedia ? localStickers : null,
     sendLocalSticker: send && autonomousMedia ? async (contact, kind, asset) => {
       const isGroup = kind === 'group';

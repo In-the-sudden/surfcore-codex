@@ -207,3 +207,106 @@ test('capacity compaction is a no-op below and at the active limit', async () =>
     assert.equal((await store.readMemory(role, 'qq-group-10010', { limit: 200, maxDays: Infinity })).length, count);
   }
 });
+
+test('card metadata normalizes without changing legacy card shapes and stable kinds decay more slowly', async () => {
+  const role = 'kind-decay', scope = 'qq-10002', now = Date.now();
+  await store.createCharacter(role, '# Kinds');
+  const rows = store.MEMORY_KINDS.map((kind, index) => ({ id: String(index + 1).repeat(24), at: new Date(now - 40 * 86_400_000).toISOString(), incoming: kind }));
+  await writeFile(join(data, 'characters', role, scope + '.jsonl'), rows.map(JSON.stringify).join('\n') + '\n');
+  for (let index = 0; index < rows.length; index++) await store.updateMemoryCard(role, scope, rows[index].id, {
+    who: 'A', event: rows[index].incoming, feeling: 'calm', kind: ' ' + store.MEMORY_KINDS[index] + ' ',
+    tags: [' music ', 'music', '', null, 'a', 'b', 'c', 'd', 'e', 'f'],
+  });
+  const items = (await store.listMemoryPage(role)).items;
+  for (const row of items) {
+    assert.equal(row.extractionState, 'manual');
+    assert.deepEqual(row.tags, ['music', 'a', 'b', 'c', 'd', 'e']);
+    assert.equal(row.warmth, row.weight);
+    assert.equal(row.weight, ['fact', 'preference', 'relation'].includes(row.kind) ? 78 : 33);
+  }
+  const [recalled] = await store.readMemory(role, scope, { maxDays: Infinity });
+  assert.equal(recalled.card.kind, 'fact');
+  assert.deepEqual(recalled.card.tags, ['music', 'a', 'b', 'c', 'd', 'e']);
+  await store.updateMemoryCard(role, scope, rows[0].id, { who: 'A', event: 'updated' });
+  assert.equal((await store.readMemory(role, scope, { maxDays: Infinity }))[0].card.kind, 'fact');
+  await store.updateMemoryCard(role, scope, rows[0].id, { who: 'A', event: 'returned', feeling: 'calm', kind: 'bad', tags: [] });
+  assert.deepEqual((await store.readMemory(role, scope, { maxDays: Infinity }))[0].card, { who: 'A', event: 'returned', feeling: 'calm' });
+});
+
+test('memory cloud joins cards, extraction, state and compression, filters queries and preserves scope identity', async () => {
+  const { extractMemoryBatch } = await import('../plugin/src/memory-extraction.mjs');
+  const role = 'cloud', scope = 'codex', now = Date.now(), dir = join(data, 'characters', role);
+  await store.createCharacter(role, '# Cloud');
+  await writeFile(join(dir, 'codex.jsonl'), [
+    { id: 'a'.repeat(24), at: new Date(now - 40 * 86_400_000).toISOString(), incoming: 'old visit' },
+    { id: 'b'.repeat(24), at: new Date(now - 10 * 86_400_000).toISOString(), incoming: 'learning guitar' },
+    { id: 'c'.repeat(24), at: new Date(now - 2 * 86_400_000).toISOString(), incoming: 'practicing guitar' },
+    { id: 'd'.repeat(24), at: new Date(now).toISOString(), incoming: 'nothing worth extracting' },
+  ].map(JSON.stringify).join('\n') + '\n');
+  const first = await extractMemoryBatch(role, scope, { limit: 3, generate: async ({ message }) => {
+    const { records } = JSON.parse(message);
+    return JSON.stringify({ candidates: [{ sourceIds: records.slice(1).map((row) => row.sourceId), who: 'A', event: 'guitar practice', feeling: 'calm', importance: 2, kind: 'preference', tags: ['music'] }] });
+  } });
+  await extractMemoryBatch(role, scope, { generate: async () => '{"candidates":[]}' });
+  await store.addMemory(role, scope, { incoming: 'pending message' });
+  // Shared notes may have the same legacy ID as a conversation record.
+  await writeFile(join(dir, 'shared.jsonl'), JSON.stringify({ id: 'c'.repeat(24), at: new Date(now).toISOString(), note: 'a shared note' }) + '\n');
+  await store.updateMemoryCard(role, 'shared', 'c'.repeat(24), { who: 'A', event: 'music fact', kind: 'fact', tags: ['music'] });
+  await store.updateMemoryArchive(role, scope, 'a'.repeat(24), true);
+  await store.updateMemoryWeight(role, scope, 'b'.repeat(24), 'pin', true);
+  await writeFile(join(dir, 'memory-state.jsonl'), JSON.stringify({ scope, memoryId: 'c'.repeat(24), reinforcedCount: 3 }) + '\n');
+  await writeFile(join(dir, 'narrative-compressions.jsonl'), JSON.stringify({ version: 1, at: new Date(now).toISOString(), changes: [
+    { scope, memoryId: 'c'.repeat(24), sourceIds: ['d'.repeat(24)], level: 2 },
+  ] }) + '\n');
+  const cloud = await store.memoryCloud(role, { now });
+  assert.equal(cloud.generatedAt, now);
+  assert.equal(cloud.stats.total, 6);
+  assert.equal(cloud.stats.active, 5);
+  assert.equal(cloud.stats.archived, 1);
+  assert.equal(cloud.stats.pinned, 1);
+  assert.equal(cloud.stats.byKind.preference, 2);
+  assert.equal(cloud.stats.scopes.shared, 1);
+  assert.equal(new Set(cloud.nodes.map((node) => node.id)).size, 6);
+  const node = cloud.nodes.find((item) => item.id === scope + ':' + 'c'.repeat(24));
+  assert.equal(node.reinforcedCount, 3);
+  assert.equal(node.extractionState, 'card');
+  assert.equal(node.warmth, 59);
+  assert.equal(node.createdAt, new Date(now - 2 * 86_400_000).toISOString());
+  assert.ok(Date.parse(node.updatedAt) >= now);
+  assert.deepEqual(new Set(cloud.nodes.map((item) => item.extractionState)), new Set(['scanned', 'card', 'pending', 'manual']));
+  for (const type of ['source', 'lineage', 'tag']) assert.ok(cloud.edges.some((edge) => edge.type === type), type);
+  assert.ok(cloud.edges.every((edge) => edge.source !== edge.target && cloud.nodes.some((item) => item.id === edge.source) && cloud.nodes.some((item) => item.id === edge.target)));
+  assert.equal(cloud.clusters.find((cluster) => cluster.key === 'tag:music').count, 3);
+  const page = await store.listMemoryPage(role, { search: 'music' });
+  assert.equal(page.total, 3);
+  assert.ok(page.items.some((item) => item.linkedCandidateIds.includes(first.candidates[0].id)));
+  assert.equal((await store.memoryCloud(role, { range: '7d', now })).stats.total, 4);
+  assert.equal((await store.memoryCloud(role, { range: '30d', now })).stats.total, 5);
+  assert.equal((await store.memoryCloud(role, { q: 'CALM', scope, now })).stats.total, 2);
+  assert.equal((await store.memoryCloud(role, { q: 'shared', now })).stats.total, 1);
+  assert.equal((await store.memoryCloud(role, { q: 'missing', now })).stats.total, 0);
+  await assert.rejects(store.memoryCloud(role, { range: '1d' }), /查询/);
+  await assert.rejects(store.memoryCloud(role, { scope: '../outside' }), /范围/);
+});
+
+test('memory cloud connects lineage across replacements and bounds common tag and who edges', async () => {
+  const { extractMemoryBatch } = await import('../plugin/src/memory-extraction.mjs');
+  const role = 'cloud-lineage', scope = 'qq-10002';
+  await store.createCharacter(role, '# Lineage');
+  const generate = async ({ message }) => {
+    const input = JSON.parse(message);
+    return JSON.stringify({ candidates: [{ sourceIds: input.records.map((row) => row.sourceId), previousCandidateIds: (input.previousCandidates || []).map((card) => card.id),
+      who: 'A', event: '喜欢音乐', feeling: '', importance: 1, kind: 'preference', tags: ['music'] }] });
+  };
+  await store.addMemory(role, scope, { incoming: '音乐' });
+  await extractMemoryBatch(role, scope, { owner: '10001', generate });
+  await store.addMemory(role, scope, { incoming: '练琴' });
+  await extractMemoryBatch(role, scope, { owner: '10001', generate });
+  assert.ok((await store.memoryCloud(role)).edges.some((edge) => edge.type === 'lineage'));
+  const rows = Array.from({ length: 250 }, (_, index) => ({ id: index.toString(16).padStart(24, '0'), at: new Date().toISOString(), note: 'note' }));
+  await writeFile(join(data, 'characters', role, 'shared.jsonl'), rows.map(JSON.stringify).join('\n') + '\n');
+  await writeFile(join(data, 'characters', role, 'memory-cards.jsonl'), rows.map((row) => JSON.stringify({ scope: 'shared', memoryId: row.id, who: 'A', event: 'Music', tags: ['music'] })).join('\n') + '\n');
+  const cloud = await store.memoryCloud(role);
+  assert.equal(cloud.nodes.length, 252);
+  assert.ok(cloud.edges.filter((edge) => edge.type === 'tag').length < 2 * cloud.nodes.length);
+});

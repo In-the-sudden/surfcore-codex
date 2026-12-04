@@ -44,3 +44,208 @@
   color: var(--sl-text);
   font-size: 13px;
 }
+
+/* 3D 记忆云 & 卡片增强 */
+.tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.badge.kind-fact { background: rgba(143, 107, 232, 0.16); color: #714ec9; }
+.badge.kind-preference { background: rgba(43, 185, 154, 0.16); color: #16866e; }
+.badge.kind-event { background: rgba(107, 125, 232, 0.16); color: #4b5ec7; }
+.badge.kind-plan { background: rgba(230, 162, 60, 0.18); color: #9c650e; }
+.badge.kind-relation { background: rgba(226, 106, 150, 0.16); color: #b5406b; }
+.badge.state-pending { background: var(--sl-warn-bg); color: var(--sl-warn); }
+.badge.state-scanned { background: var(--sl-sec); color: var(--sl-muted); }
+.badge.state-card, .badge.state-manual { background: var(--sl-ok-bg); color: var(--sl-ok); }
+
+html[data-mode="dark"] .badge.kind-fact { color: #cbb6ff; }
+html[data-mode="dark"] .badge.kind-preference { color: #6ee7c8; }
+html[data-mode="dark"] .badge.kind-event { color: #a7b4ff; }
+html[data-mode="dark"] .badge.kind-plan { color: #fbbf24; }
+html[data-mode="dark"] .badge.kind-relation { color: #f79bbb; }
+
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--sl-accent);
+  color: var(--sl-accent-fg);
+}
+
+.extract-summary-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.extract-scope-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--sl-input);
+  border: 1px solid var(--sl-border);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.extract-scope-pill:hover { border-color: var(--sl-primary); }
+
+.cloud-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 12px;
+}
+
+.cloud-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--sl-sec);
+  border: 1px solid var(--sl-border);
+}
+
+.cloud-seg button {
+  margin: 0;
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: transparent;
+  color: var(--sl-muted);
+  font-size: 12px;
+}
+
+.cloud-seg button.is-active {
+  background: var(--sl-primary);
+  color: var(--sl-primary-fg);
+}
+
+.cloud-toolbar input[type="search"],
+.cloud-toolbar select {
+  width: auto;
+  min-width: 120px;
+  margin: 0;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.cloud-stage {
+  position: relative;
+  border-radius: 14px;
+  border: 1px solid var(--sl-border);
+  overflow: hidden;
+  background: var(--sl-input);
+}
+
+#memory-cloud-canvas {
+  display: block;
+  width: 100%;
+  height: 460px;
+  cursor: grab;
+  touch-action: none;
+}
+
+#memory-cloud-canvas:active { cursor: grabbing; }
+#memory-cloud-canvas.is-hovering { cursor: pointer; }
+
+#memory-cloud-shell.is-fullscreen,
+#memory-cloud-shell:fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: var(--sl-bg);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+#memory-cloud-shell.is-fullscreen .cloud-stage,
+#memory-cloud-shell:fullscreen .cloud-stage {
+  flex: 1;
+  min-height: 0;
+}
+
+#memory-cloud-shell.is-fullscreen #memory-cloud-canvas,
+#memory-cloud-shell:fullscreen #memory-cloud-canvas {
+  height: 100%;
+}
+
+.cloud-legend {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--sl-card);
+  border: 1px solid var(--sl-border);
+  backdrop-filter: blur(10px);
+  font-size: 11px;
+  color: var(--sl-muted);
+  pointer-events: none;
+}
+
+.legend-item { display: inline-flex; align-items: center; gap: 4px; }
+.legend-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; }
+.legend-dot.fact { background: #8f6be8; }
+.legend-dot.preference { background: #2bb99a; }
+.legend-dot.event { background: #6b7de8; }
+.legend-dot.plan { background: #e6a23c; }
+.legend-dot.relation { background: #e26a96; }
+
+.cloud-drawer {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  width: min(340px, calc(100% - 24px));
+  overflow-y: auto;
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--sl-card);
+  border: 1px solid var(--sl-border);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: var(--sl-shadow);
+  z-index: 5;
+}
+
+.cloud-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cloud-drawer-head h4 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.cloud-drawer label {
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+.cloud-drawer textarea,
+.cloud-drawer input,
+.cloud-drawer select {
+  padding: 6px 8px;
+  font-size: 12px;
+}
