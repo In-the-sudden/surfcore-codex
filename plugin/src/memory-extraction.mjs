@@ -25,10 +25,66 @@ async function unknownUsageProtected(now) {
   return budget.unreported > 0 && ((!policy.enabled && budget.limit > 0) || budget.weeklyLimit > 0);
 }
 
-function pendingChars(record) {
-  const incoming = typeof record.incoming === 'string' ? record.incoming
-    : (record.messages || []).map((message) => message?.text).filter((text) => typeof text === 'string').join('');
-  return Array.from(incoming + (record.sharedContextUsed ? '' : record.reply || '')).length;
+async function lowBudgetProtected(now) {
+  const [budget, policy] = await Promise.all([readBudget(new Date(now)), readQuotaPolicy()]);
+  const isLow = (limit, used) => {
+    const remaining = limit - used;
+    return remaining <= 0 || (used > 0 && remaining * 5 <= limit);
+  };
+  return (!policy.enabled && budget.limit !== null && isLow(budget.limit, budget.used)) ||
+    (budget.weeklyLimit !== null && isLow(budget.weeklyLimit, budget.weeklyUsed));
+}
+
+// This bound protects model input; the daily allowance still applies only to stored summaries.
+const MAX_RAW_BYTES = 24 * 1024;
+const MAX_FRAGMENT_BYTES = MAX_RAW_BYTES - 512;
+const MAX_FRAGMENTS = 4;
+const MAX_FRAGMENT_NOTES_BYTES = 3 * 1024;
+
+function readableRecord({ sharedContextUsed, reply, ...record }) {
+  // Do not send a reply informed by shared recall as an independent source.
+  return sharedContextUsed ? record : { ...record, reply };
+}
+
+function fragmentRecord(json) {
+  // Fast impossibility check; the exact calculation also accounts for another JSON encoding.
+  if (Buffer.byteLength(json) > MAX_FRAGMENT_BYTES * MAX_FRAGMENTS) return null;
+  const chunks = [];
+  let chunk = '', bytes = 0;
+  for (const char of json) {
+    const next = Buffer.byteLength(JSON.stringify(char)) - 2;
+    if (bytes + next > MAX_FRAGMENT_BYTES) {
+      chunks.push(chunk);
+      if (chunks.length >= MAX_FRAGMENTS) return null;
+      chunk = ''; bytes = 0;
+    }
+    chunk += char;
+    bytes += next;
+  }
+  if (chunk) chunks.push(chunk);
+  return chunks;
+}
+
+function selectExtractionBatch(pending, limit) {
+  const batch = [];
+  let bytes = 2, first, chunkable;
+  for (const row of pending) {
+    first ??= row;
+    const json = JSON.stringify(readableRecord(row));
+    const size = Buffer.byteLength(json);
+    if (size + 2 > MAX_RAW_BYTES) {
+      if (!chunkable && fragmentRecord(json)) chunkable = row;
+      continue;
+    }
+    const next = size + (batch.length ? 1 : 0);
+    if (bytes + next > MAX_RAW_BYTES) break;
+    batch.push(row);
+    bytes += next;
+    if (batch.length === limit) break;
+  }
+  // Short sources can advance even if a huge source ahead of them needs extra turns.
+  // If nothing fits, keep one pending so the caller can surface the diagnostic.
+  return batch.length ? batch : chunkable ? [chunkable] : first ? [first] : [];
 }
 
 export async function extractMemoryBatch(characterId, scope, { limit = 10, generate = runCodex, owner = process.env.SURFCORE_QQ_OWNER, now = Date.now(), canCommit = () => true } = {}) {
@@ -37,7 +93,7 @@ export async function extractMemoryBatch(characterId, scope, { limit = 10, gener
   running.add(key);
   let status;
   try {
-    status = await extractionStatus(characterId, scope, limit, now);
+    status = await extractionStatus(characterId, scope, limit, now, selectExtractionBatch);
     if (!status.batch.length) return { scope, processed: 0, candidates: [], pending: 0 };
     let daily = null, maxChars = null;
     if (scope !== 'codex') {
@@ -50,30 +106,47 @@ export async function extractMemoryBatch(characterId, scope, { limit = 10, gener
     const previousCandidates = maxChars !== null ? status.todayCandidates : [];
     const merge = previousCandidates.length ? { day: memoryDay(now), revision: status.summaryRevision, sourceRevision: status.summarySourceRevision } : null;
     const remaining = availableMemoryChars(maxChars, status.todayChars);
-    let batch = status.batch;
-    if (remaining !== null) {
-      let chars = 0, count = 0;
-      for (const record of batch) {
-        const next = pendingChars(record);
-        if (chars + next > remaining) break;
-        chars += next; count++;
-      }
-      if (remaining <= 0 || !count) throw new Error('该对话今日摘要额度不足，来源保持待处理。');
-      batch = batch.slice(0, count);
-    }
-    if (await unknownUsageProtected(now)) throw new Error('存在未知模型用量，已暂停提炼；请先核对用量。');
-    if (!canCommit()) throw new Error('提炼已取消。');
+    const batch = status.batch;
+    if (remaining !== null && remaining <= 0) throw new Error('该对话今日摘要额度不足，来源保持待处理。');
     const conversation = scope === 'codex' ? { kind: 'codex' } : scope.includes('-group-') ? { kind: 'group' } : { kind: 'private', contactId: scope.split('-').at(-1) };
-    // Keep cross-conversation recall from being written back as an independent source.
-    const records = batch.map(({ sharedContextUsed, reply, ...record }) => sharedContextUsed ? record : { ...record, reply });
-    const text = await generate({
-      role: { id: characterId, persona: '根据会话原文整理候选记忆。' },
-      extractionMode: true,
-      message: JSON.stringify({ conversation, records, ...(maxChars === null ? {} : { maxChars }),
-        ...(merge ? { previousCandidates: previousCandidates.map(({ id, who, event, feeling, importance, kind, tags, shareAvailable }) =>
-          ({ id, who, event, feeling, importance, ...normalizeMemoryMetadata({ kind, tags }), shareEligible: shareAvailable })) } : {}) }),
-    });
-    const candidates = parseExtraction(text);
+    const budgetInput = {
+      ...(maxChars === null ? {} : { maxChars }),
+      ...(merge ? { previousCandidates: previousCandidates.map(({ id, who, event, feeling, importance, kind, tags, shareAvailable }) =>
+        ({ id, who, event, feeling, importance, ...normalizeMemoryMetadata({ kind, tags }), shareEligible: shareAvailable })) } : {}),
+    };
+    const runExtraction = async (payload) => {
+      if (await unknownUsageProtected(now)) throw new Error('存在未知模型用量，已暂停提炼；请先核对用量。');
+      if (!canCommit()) throw new Error('提炼已取消。');
+      const text = await generate({
+        role: { id: characterId, persona: '根据会话原文整理候选记忆。' },
+        extractionMode: true,
+        message: JSON.stringify(payload),
+      });
+      return parseExtraction(text);
+    };
+    const records = batch.map(readableRecord);
+    let candidates;
+    if (records.length === 1 && Buffer.byteLength(JSON.stringify(records)) > MAX_RAW_BYTES) {
+      const parts = fragmentRecord(JSON.stringify(records[0]));
+      if (!parts) throw new Error('单条原始记录超过分段提炼上限，原文保留待处理。');
+      const { sourceId } = records[0];
+      const fragmentNotes = [];
+      for (const [i, jsonExcerpt] of parts.entries()) {
+        const index = i + 1;
+        const notes = await runExtraction({
+          conversation, sourceFragment: { sourceId, index, total: parts.length, jsonExcerpt },
+        });
+        if (notes.length > 8 || Buffer.byteLength(JSON.stringify(notes)) > MAX_FRAGMENT_NOTES_BYTES ||
+            notes.some((note) => !note || !Array.isArray(note.sourceIds) || note.sourceIds.length !== 1 || note.sourceIds[0] !== sourceId ||
+              (note.previousCandidateIds !== undefined && (!Array.isArray(note.previousCandidateIds) || note.previousCandidateIds.length)))) {
+          throw new Error('分段提炼返回的草稿格式或长度无效，原文保留待处理。');
+        }
+        fragmentNotes.push({ index, candidates: notes });
+      }
+      candidates = await runExtraction({ conversation, sourceId, fragmentNotes, ...budgetInput });
+    } else {
+      candidates = await runExtraction({ conversation, records, ...budgetInput });
+    }
     const revision = createHash('sha256').update(JSON.stringify(batch)).digest('hex');
     const result = await commitExtraction(characterId, scope, batch.map((row) => row.sourceId), candidates, revision, daily, merge, canCommit);
     const after = await extractionStatus(characterId, scope, limit, now);
@@ -113,7 +186,10 @@ export async function memoryExtractionStatus(characterId, scope, { owner, now = 
   else if (!/^[1-9][0-9]{3,14}$/.test(owner || '')) automatic = { state: 'owner-unavailable' };
   else {
     automatic = automaticTiming(status, await extractionSchedule(characterId, scope), now);
-    if (automatic.state === 'due' && await unknownUsageProtected(now)) automatic.state = 'usage-unknown';
+    if (automatic.state === 'due') {
+      if (await unknownUsageProtected(now)) automatic.state = 'usage-unknown';
+      else if (await lowBudgetProtected(now)) automatic.state = 'low-budget';
+    }
   }
   return { pending, processed, candidates, todayChars, lastProcessedAt, firstPendingAt: status.firstPendingAt, lastPendingAt: status.lastPendingAt, automatic,
     shareableCount: candidates.filter(({ shareAvailable }) => shareAvailable).length };
@@ -133,6 +209,9 @@ export async function autoExtractMemory(characterId, scope, { owner, now = Date.
   if (timing.state !== 'due') {
     if (schedule.firstPendingAt !== status.firstPendingAt) await setExtractionSchedule(characterId, scope, { firstPendingAt: status.firstPendingAt });
     return { triggered: false, reason: timing.state, dueAt: timing.dueAt };
+  }
+  if (await lowBudgetProtected(now)) {
+    return { triggered: false, reason: 'low-budget', dueAt: new Date(now + 30 * 60_000).toISOString() };
   }
   let result;
   try {

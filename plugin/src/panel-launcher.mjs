@@ -9,9 +9,12 @@ import { fileURLToPath } from 'node:url';
 import { startPanel } from './panel.mjs';
 import { dataDirectory } from './role-storage.mjs';
 
-const profile = createHash('sha256').update(homedir().toLowerCase()).update('\0')
-  .update(dataDirectory.toLowerCase()).digest('hex');
-const panelPipe = '\\\\.\\pipe\\surfcore-panel-v1-' + profile;
+export function panelPipeFor(installation) {
+  const profile = createHash('sha256').update(homedir().toLowerCase()).update('\0').update(dataDirectory.toLowerCase());
+  if (installation) profile.update('\0').update(installation.toLowerCase());
+  return '\\\\.\\pipe\\surfcore-panel-v1-' + profile.digest('hex');
+}
+const panelPipe = panelPipeFor();
 const openCommand = Buffer.of(1);
 
 function openDefaultBrowser(url) {
@@ -32,15 +35,19 @@ function openDefaultBrowser(url) {
   });
 }
 
-export function createPanelLauncher({ openBrowser = openDefaultBrowser } = {}) {
+export function createPanelLauncher({ openBrowser = openDefaultBrowser, updates, panelOptions } = {}) {
   let panel;
   let opening;
+
+  async function prepare(onReady) {
+    panel ??= await startPanel({ maintainVoiceCache: true, updates, ...panelOptions, onReady });
+    return panel;
+  }
 
   async function open() {
     if (process.platform !== 'win32') throw new Error('此入口需要 Windows 桌面。');
     opening ??= (async () => {
-      panel ??= await startPanel({ maintainVoiceCache: true });
-      await openBrowser(panel.url);
+      await openBrowser((await prepare()).url);
       return { opened: true };
     })().finally(() => { opening = undefined; });
     return opening;
@@ -53,7 +60,7 @@ export function createPanelLauncher({ openBrowser = openDefaultBrowser } = {}) {
     await active?.close();
   }
 
-  return { open, close };
+  return { open, close, prepare };
 }
 
 export function requestPanelOpen(pipe = panelPipe) {
@@ -76,8 +83,9 @@ export function requestPanelOpen(pipe = panelPipe) {
   });
 }
 
-export async function servePanelLauncher(pipe = panelPipe, openBrowser) {
-  const launcher = createPanelLauncher({ openBrowser });
+export async function servePanelLauncher(pipe = panelPipe, openBrowser, { updates, panelOptions, onReady } = {}) {
+  const launcher = createPanelLauncher({ openBrowser, updates, panelOptions });
+  let startup;
   const server = createServer((socket) => {
     // The pipe accepts only an open command. The HTTP access key stays in this process.
     socket.on('error', () => socket.destroy());
@@ -86,6 +94,7 @@ export async function servePanelLauncher(pipe = panelPipe, openBrowser) {
       if (!bytes.equals(openCommand)) return socket.destroy();
       socket.setTimeout(0);
       try {
+        await startup;
         await launcher.open();
         socket.end(openCommand);
       } catch {
@@ -94,24 +103,36 @@ export async function servePanelLauncher(pipe = panelPipe, openBrowser) {
     });
   });
   await once(server.listen({ path: pipe, readableAll: false, writableAll: false }), 'listening');
-  return async () => {
+  const close = async () => {
     await new Promise((resolve) => server.close(resolve));
     await launcher.close();
   };
+  if (onReady) {
+    startup = launcher.prepare(onReady);
+    try {
+      await startup;
+    } catch (error) {
+      await close();
+      throw error;
+    }
+  }
+  return close;
 }
 
-export async function openSurfcorePanel() {
+export async function openSurfcorePanel({
+  pipe = panelPipe, worker = fileURLToPath(new URL('./panel-worker.mjs', import.meta.url)), workerArgs = [],
+} = {}) {
   if (process.platform !== 'win32') throw new Error('此入口需要 Windows 桌面。');
-  if (await requestPanelOpen()) return { opened: true };
-  const worker = fileURLToPath(new URL('./panel-worker.mjs', import.meta.url));
-  const child = spawn(process.execPath, [worker], {
+  if (await requestPanelOpen(pipe)) return { opened: true };
+  const child = spawn(process.execPath, [worker, ...workerArgs], {
     detached: true, windowsHide: true, stdio: 'ignore', env: { ...process.env, SURFCORE_DATA_DIR: dataDirectory },
   });
   await once(child, 'spawn');
   child.unref();
-  for (let attempt = 0; attempt < 60; attempt++) {
+  const attempts = workerArgs.length ? 260 : 60;
+  for (let attempt = 0; attempt < attempts; attempt++) {
     await delay(100);
-    if (await requestPanelOpen()) return { opened: true };
+    if (await requestPanelOpen(pipe)) return { opened: true };
   }
   throw new Error('控制台进程未能启动，请稍后重试。');
 }

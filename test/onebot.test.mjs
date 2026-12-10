@@ -5,10 +5,11 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const liveModel = process.env.SURFCORE_TEST_LIVE_MODEL === '1';
 
-test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model'), { timeout: liveModel ? 120_000 : 8_000 }, async () => {
+test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model'), { timeout: liveModel ? 120_000 : 8_000 }, async (t) => {
   const data = await mkdtemp(join(tmpdir(), 'surfcore-onebot-'));
   process.env.SURFCORE_DATA_DIR = data;
   const { sampleEvent, startOneBot } = await import('../plugin/src/bridge.mjs');
@@ -19,6 +20,8 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
   let loginAuth;
   let incomingEvent;
   let historyRequests = [];
+  const deliveryReadbacks = [];
+  let textDelivery = {};
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -29,6 +32,25 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
       return;
     }
     const body = JSON.parse(Buffer.concat(chunks));
+    if (req.url === '/get_msg' && body.message_id === 42) {
+      deliveryReadbacks.push(body);
+      if (textDelivery.readback === 'pending') {
+        textDelivery.started.resolve(res);
+        return;
+      }
+      if (textDelivery.readback === 'failure') {
+        res.writeHead(502).end('{}');
+        return;
+      }
+      const group = httpRequest.path === '/send_group_msg';
+      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: {
+        message_id: 42, message_type: group ? 'group' : 'private', user_id: 10001,
+        ...(group ? { group_id: textDelivery.readback === 'mismatch' ? 10005 : httpRequest.body.group_id }
+          : { target_id: httpRequest.body.user_id }),
+        message: httpRequest.body.message,
+      } }));
+      return;
+    }
     if (req.url === '/get_msg' || req.url === '/get_friend_msg_history') {
       historyRequests.push({ path: req.url, body });
       const quote = {
@@ -42,7 +64,10 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
     }
     sendCalls++;
     httpRequest = { path: req.url, auth: req.headers.authorization, body };
-    res.end('{"status":"ok","retcode":0,"data":{"message_id":42}}');
+    const text = body.message?.[0]?.type === 'text';
+    res.end(JSON.stringify({ status: text && textDelivery.rejected ? 'failed' : 'ok', retcode: 0,
+      data: text && textDelivery.noReceipt ? {} : { message_id: text ? '42' : 42 },
+    }));
   });
   server.on('upgrade', (req, socket) => {
     connection = socket;
@@ -74,10 +99,11 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
       httpUrl: 'http://127.0.0.1:' + port, wsToken: 'fake-ws', httpToken: 'fake-http', send: true, generate };
     await assert.rejects(startOneBot({ ...options, selfId: '10009' }), /登录账号和配置的机器人 QQ 不一致/);
     assert.equal(connection, undefined);
-    const run = startOneBot(options);
+    const events = [];
+    const run = startOneBot({ ...options, onEvent: (event) => events.push(event) });
     run.catch((error) => { failure = error; });
 
-    // Wait for the bridge to persist the confirmed reply before closing the fixture.
+    // Wait for readback and persistence before closing the fixture.
     const { readMemory } = await import('../plugin/src/store.mjs');
     const deadline = Date.now() + (liveModel ? 110_000 : 2_500);
     let sent = [];
@@ -97,6 +123,11 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
     const expectedReply = liveModel ? /林/ : /^hello back$/;
     assert.match(sent[0].reply, expectedReply);
     assert.deepEqual(httpRequest.body.message, [{ type: 'text', data: { text: sent[0].reply } }]);
+    assert.deepEqual(deliveryReadbacks, [{ message_id: 42 }]);
+    assert.deepEqual(events.slice(1), [
+      { type: 'sent', kind: 'private', contact: '10002', format: 'text', deliveryStatus: 'accepted', messageId: 42 },
+      { type: 'textVerified', kind: 'private', contact: '10002', deliveryStatus: 'verified', messageId: 42 },
+    ]);
     connection.write(Buffer.from([0x88, 2, 0x03, 0xe8]));
     connection.end();
     await run;
@@ -190,7 +221,7 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
           return { action: 'speak', text: '引用已预载。' };
         },
         onEvent: (event) => {
-          if (event.type === (send ? 'sent' : 'preview')) completed.resolve();
+          if (event.type === (send ? 'textVerified' : 'preview')) completed.resolve();
           if (event.type === 'error') completed.reject(new Error(event.message));
         },
       });
@@ -205,6 +236,120 @@ test('OneBot private reply through ' + (liveModel ? 'live Codex' : 'a stub model
       connection.end();
       await quoteRun;
     }
+
+    const textCases = [
+      { name: 'text readback HTTP failure remains accepted', readback: 'failure' },
+      { name: 'mismatched group target remains accepted', group: true, readback: 'mismatch' },
+      { name: 'matching group readback verifies the text', group: true, verified: true },
+      { name: 'missing numeric receipt is accepted without readback', noReceipt: true },
+      { name: 'OneBot must accept the send before emitting a delivery event', rejected: true },
+    ];
+    for (const [index, testCase] of textCases.entries()) {
+      await t.test(testCase.name, async () => {
+        textDelivery = testCase;
+        incomingEvent = sampleEvent('text delivery fixture', 20 + index);
+        const kind = testCase.group ? 'group' : 'private';
+        const contact = testCase.group ? '10004' : '10002';
+        if (testCase.group) {
+          incomingEvent.message_type = 'group';
+          incomingEvent.group_id = Number(contact);
+          incomingEvent.message.unshift({ type: 'at', data: { qq: '10001' } });
+        }
+        const received = [];
+        const completed = Promise.withResolvers();
+        const before = sendCalls, readbacksBefore = deliveryReadbacks.length;
+        const run = startOneBot({ ...options, groups: ['10004'], generate: async () => 'text reply',
+          onEvent: (event) => {
+            if (event.type !== 'connected') received.push(event);
+            if (['textVerified', 'textUnverified', 'error'].includes(event.type)) completed.resolve();
+          },
+        });
+        run.catch(completed.reject);
+        const timer = setTimeout(() => completed.reject(new Error('Missing text delivery outcome')), 2_500);
+        try { await completed.promise; }
+        finally {
+          clearTimeout(timer);
+          connection.write(Buffer.from([0x88, 2, 0x03, 0xe8]));
+          connection.end();
+          await run;
+        }
+        assert.equal(sendCalls, before + 1, 'the bridge must send text at most once');
+        assert.deepEqual(deliveryReadbacks.slice(readbacksBefore), testCase.noReceipt || testCase.rejected ? [] : [{ message_id: 42 }]);
+        if (testCase.rejected) {
+          assert.ok(received.length > 0);
+          assert.ok(received.every(({ type, message }) => type === 'error' && /OneBot send_private_msg 失败/.test(message)));
+        } else {
+          const receipt = testCase.noReceipt ? {} : { messageId: 42 };
+          assert.deepEqual(received, [
+            { type: 'sent', kind, contact, format: 'text', deliveryStatus: 'accepted', ...receipt },
+            { type: testCase.verified ? 'textVerified' : 'textUnverified', kind, contact,
+              deliveryStatus: testCase.verified ? 'verified' : 'accepted', ...receipt },
+          ]);
+        }
+      });
+    }
+
+    await t.test('disconnect during text readback drops the interrupted turn without retrying', async () => {
+      const started = Promise.withResolvers();
+      textDelivery = { readback: 'pending', started };
+      incomingEvent = sampleEvent('disconnect during text readback', 80);
+      const events = [], before = sendCalls;
+      const run = startOneBot({ ...options, generate: async () => 'fixture reply', onEvent: ({ type }) => events.push(type) });
+      run.catch(started.reject);
+      let readback;
+      try {
+        readback = await started.promise;
+        connection.destroy();
+        await assert.rejects(run, /OneBot WebSocket (已断开|连接失败)/);
+        const rows = await readMemory('lin', 'qq-10002');
+        assert.ok(rows.every(({ incoming }) => incoming !== 'disconnect during text readback'));
+        assert.deepEqual(events, ['connected', 'sent']);
+        assert.equal(sendCalls, before + 1);
+      } finally {
+        readback?.destroy();
+        connection?.destroy();
+        textDelivery = {};
+        await run.catch(() => {});
+      }
+    });
+
+    await t.test('abrupt OneBot disconnect aborts an in-flight generation without delivery or handler errors', async () => {
+      const started = Promise.withResolvers();
+      const cleanup = new AbortController();
+      const events = [];
+      const before = sendCalls;
+      incomingEvent = sampleEvent('disconnect during generation', 13);
+      const run = startOneBot({ ...options,
+        generate: async ({ signal }) => {
+          started.resolve(signal);
+          const workSignal = signal ? AbortSignal.any([signal, cleanup.signal]) : cleanup.signal;
+          await delay(30_000, undefined, { signal: workSignal });
+          return 'late reply';
+        },
+        onEvent: ({ type }) => events.push(type),
+      });
+      run.catch(started.reject);
+      try {
+        const signal = await started.promise;
+        assert.ok(signal instanceof AbortSignal, 'in-flight generation must receive an AbortSignal');
+        assert.equal(signal.aborted, false);
+        const start = performance.now();
+        connection.destroy();
+        await assert.rejects(Promise.race([
+          run,
+          delay(1000, undefined, { signal: cleanup.signal }).then(() => assert.fail('disconnect exceeded 1000 ms')),
+        ]), /OneBot WebSocket (已断开|连接失败)/);
+        assert.ok(performance.now() - start < 1000);
+        assert.equal(signal.aborted, true);
+        assert.equal(signal.reason.name, 'AbortError');
+        assert.deepEqual(events, ['connected']);
+        assert.equal(sendCalls, before);
+      } finally {
+        connection?.destroy();
+        cleanup.abort();
+        await run.catch(() => {});
+      }
+    });
   } finally {
     connection?.destroy();
     server.close();

@@ -13,6 +13,29 @@ const { createQQManager, snowTokens } = await import('../plugin/src/qq-manager.m
 const { createMessageHandler, sampleEvent } = await import('../plugin/src/bridge.mjs');
 const bridgeConfig = { owner: '10002', selfId: '10001', admins: [], groups: ['10004'], wsUrl: 'ws://127.0.0.1:3001', httpUrl: 'http://127.0.0.1:3000' };
 
+function mentionedGroup(text, id, groupId = 10004) {
+  const event = sampleEvent(text, id);
+  return { ...event, message_type: 'group', group_id: groupId,
+    message: [{ type: 'at', data: { qq: '10001' } }, ...event.message] };
+}
+
+async function within(promise, message) {
+  const timer = new AbortController();
+  try {
+    return await Promise.race([promise, setTimeout(2_000, undefined, { signal: timer.signal }).then(() => assert.fail(message))]);
+  } finally { timer.abort(); }
+}
+
+async function pendingGroupState(withUnread) {
+  const file = unreadStateFile(), scope = 'qq-group-10004';
+  const incoming = { kind: 'group', contact: '10004', messageId: '1', text: '等待中的群消息', senderId: '10002' };
+  await writeFile(file, JSON.stringify({
+    op: 'snapshot', sessions: withUnread ? { [scope]: [{ ...incoming, at: Date.now() }] } : {},
+    pending: { [scope]: { action: 'wait', deadline: Date.now() + 5_000, waitMs: 5_000, watermark: '1', incoming } },
+  }) + '\n');
+  return file;
+}
+
 test('SnowLuma credentials require matching bot and endpoints', async () => {
   const root = await mkdtemp(join(tmpdir(), 'snow-config-test-'));
   try {
@@ -152,6 +175,287 @@ test('a fatal login mismatch stops the QQ bridge without retrying', { timeout: 2
   assert.equal(calls, 1);
 });
 
+test('QQ status logs accepted text separately from verified and unverified readbacks', async (t) => {
+  const manager = createQQManager({ runner: async ({ onEvent, signal }) => {
+    onEvent({ type: 'connected' });
+    onEvent({ type: 'sent', kind: 'private', contact: '10002', format: 'text', deliveryStatus: 'accepted', messageId: 42 });
+    onEvent({ type: 'textVerified', kind: 'private', contact: '10002', deliveryStatus: 'verified', messageId: 42 });
+    onEvent({ type: 'sent', kind: 'group', contact: '10004', format: 'text', deliveryStatus: 'accepted' });
+    onEvent({ type: 'textUnverified', kind: 'group', contact: '10004', deliveryStatus: 'accepted' });
+    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+  } });
+  t.after(() => manager.stop());
+  await manager.save(bridgeConfig);
+  await manager.start({ mode: 'send' });
+  const { log } = await manager.status();
+  assert.deepEqual(log.map(({ message }) => message).slice(-4), [
+    'OneBot 已接受文字 · 私聊尾号 0002',
+    'OneBot 回读确认文字已发送。',
+    'OneBot 已接受文字 · 群尾号 0004',
+    'OneBot 已接受文字，暂未回读确认。',
+  ]);
+});
+
+test('QQ runs different scopes concurrently within the slot cap, preserving FIFO and silent group backpressure', async () => {
+  const entered = [];
+  const delivered = [];
+  const gates = new Map(['A1', 'A2', 'B1', 'owner'].map((text) =>
+    [text, { started: Promise.withResolvers(), resume: Promise.withResolvers() }]));
+  const handle = createMessageHandler({ ...bridgeConfig, groups: ['10004', '10005'], maxConcurrent: 2, maxQueue: 4, record: false,
+    resolveMedia: async ({ text }) => {
+      entered.push(text);
+      const gate = gates.get(text);
+      gate?.started.resolve();
+      await gate?.resume.promise;
+      return { text, images: [] };
+    },
+    generate: async ({ message }) => message,
+    deliver: async (contact, reply) => { delivered.push([contact, reply]); },
+  });
+  try {
+    const a1 = handle(mentionedGroup('A1', 1));
+    await within(gates.get('A1').started.promise, 'group A did not start');
+    const a2 = handle(mentionedGroup('A2', 2));
+    const b1 = handle(mentionedGroup('B1', 3, 10005));
+    await within(gates.get('B1').started.promise, 'group B was blocked by group A');
+    const owner = handle(sampleEvent('owner', 4));
+    assert.equal(await within(handle(mentionedGroup('overflow', 5, 10005)), 'full group queue did not drop the message'), null);
+    assert.deepEqual(entered, ['A1', 'B1']);
+    assert.deepEqual(delivered, [], 'a full group queue must stay silent');
+
+    gates.get('B1').resume.resolve();
+    await within(gates.get('owner').started.promise, 'the owner did not acquire the freed slot');
+    assert.deepEqual(entered, ['A1', 'B1', 'owner']);
+    gates.get('owner').resume.resolve();
+    await owner;
+    assert.deepEqual(delivered, [['10005', 'B1'], ['10002', 'owner']]);
+
+    gates.get('A1').resume.resolve();
+    await within(gates.get('A2').started.promise, 'second message in group A did not start');
+    assert.equal((await a1).reply, 'A1');
+    gates.get('A2').resume.resolve();
+    await Promise.all([a2, b1, handle.idle()]);
+    assert.deepEqual(delivered, [['10005', 'B1'], ['10002', 'owner'], ['10004', 'A1'], ['10004', 'A2']]);
+  } finally {
+    for (const { resume } of gates.values()) resume.resolve();
+    await handle.close();
+  }
+});
+
+test('closing QQ cancels heads waiting for slots before draining the active scope', async () => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const entered = [], delivered = [];
+  const handle = createMessageHandler({ ...bridgeConfig, groups: ['10004', '10005'], maxConcurrent: 1, record: false,
+    resolveMedia: async ({ text }, { signal }) => {
+      entered.push(text);
+      if (text === 'active') {
+        started.resolve(signal);
+        await release.promise;
+      }
+      return { text, images: [] };
+    },
+    generate: async () => 'unexpected reply',
+    deliver: async (...args) => { delivered.push(args); },
+  });
+  try {
+    const active = handle(mentionedGroup('active', 1));
+    const signal = await within(started.promise, 'active scope did not start');
+    const sameScope = handle(mentionedGroup('same scope', 2));
+    const owner = handle(sampleEvent('owner', 3));
+    const otherGroup = handle(mentionedGroup('other group', 4, 10005));
+    await setImmediate();
+    assert.deepEqual(entered, ['active']);
+
+    let drained = false;
+    const closing = handle.close().then(() => { drained = true; });
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(await within(Promise.all([owner, otherGroup]), 'slot waiters were not canceled'), [null, null]);
+    assert.equal(drained, false);
+    release.resolve();
+    await within(closing, 'QQ scope queues did not drain');
+    assert.deepEqual(await Promise.all([active, sameScope]), [null, null]);
+    assert.equal(await handle(sampleEvent('after close', 5)), null);
+    assert.deepEqual(entered, ['active']);
+    assert.deepEqual(delivered, []);
+  } finally {
+    release.resolve();
+    await handle.close();
+  }
+});
+
+test('closing QQ waits for unread state cleanup triggered by loading the persisted journal', async () => {
+  const file = await pendingGroupState(false);
+  const pruning = Promise.withResolvers(), release = Promise.withResolvers();
+  const handle = createMessageHandler({ ...bridgeConfig, persistUnread: true, unreadStateFile: file, social: { enabled: true },
+    stateLock: async (work) => {
+      pruning.resolve();
+      await release.promise;
+      return work();
+    },
+  });
+  try {
+    let drained = false;
+    const closing = handle.close().then(() => { drained = true; });
+    await within(pruning.promise, 'unread journal cleanup did not start');
+    assert.equal(drained, false);
+    release.resolve();
+    await within(closing, 'unread journal cleanup did not drain');
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).pending, {});
+  } finally {
+    release.resolve();
+    await handle.close();
+  }
+});
+
+test('closing QQ during a consent acknowledgement does not rearm pending group waiters', async () => {
+  const acknowledging = Promise.withResolvers(), acknowledge = Promise.withResolvers();
+  const timers = new Set();
+  const handle = createMessageHandler({ ...bridgeConfig, persistUnread: true, unreadStateFile: await pendingGroupState(true), social: { enabled: true },
+    deliver: async () => { acknowledging.resolve(); await acknowledge.promise; },
+    scheduleTimer: (callback) => { timers.add(callback); return callback; },
+    cancelTimer: (callback) => timers.delete(callback),
+  });
+  try {
+    const grant = handle(sampleEvent('同意群聊', 2));
+    await within(acknowledging.promise, 'consent acknowledgement did not start');
+    const closing = handle.close();
+    acknowledge.resolve();
+    await within(Promise.all([grant, closing]), 'consent acknowledgement did not drain');
+    assert.equal(timers.size, 0);
+  } finally {
+    acknowledge.resolve();
+    await handle.close();
+  }
+});
+
+test('a queued group timer cannot act on a replacement waiter in that scope', async () => {
+  const blocking = Promise.withResolvers(), release = Promise.withResolvers();
+  const timers = new Map();
+  let groupTurns = 0;
+  const handle = createMessageHandler({ ...bridgeConfig, maxConcurrent: 1, record: false, social: { enabled: true },
+    resolveMedia: async ({ text }) => {
+      if (text === 'block a slot') { blocking.resolve(); await release.promise; }
+      return { text, images: [] };
+    },
+    generate: async ({ decisionMode }) => decisionMode
+      ? JSON.stringify({ action: 'wait', waitMs: 5_000 * ++groupTurns })
+      : 'private reply',
+    deliver: async () => {},
+    scheduleTimer: (callback, delay) => { timers.set(callback, delay); return callback; },
+    cancelTimer: (callback) => timers.delete(callback),
+  });
+  try {
+    await handle(sampleEvent('同意群聊', 1));
+    await handle(mentionedGroup('start a wait', 2));
+    const [oldTimer] = timers.keys();
+    assert.equal(timers.get(oldTimer), 5_000);
+    const privateTurn = handle(sampleEvent('block a slot', 3));
+    await within(blocking.promise, 'private turn did not acquire its slot');
+    const newWait = handle(mentionedGroup('replace the wait', 4));
+    await setImmediate();
+    timers.delete(oldTimer);
+    oldTimer();
+    release.resolve();
+    await Promise.all([privateTurn, newWait, handle.idle()]);
+    assert.equal(groupTurns, 2);
+    assert.deepEqual([...timers.values()], [10_000]);
+  } finally {
+    release.resolve();
+    await handle.close();
+  }
+});
+
+test('concurrent QQ scopes keep one song learning job while its acknowledgement is pending', async () => {
+  const acknowledging = Promise.withResolvers(), acknowledge = Promise.withResolvers(), learned = Promise.withResolvers();
+  const groupReplies = [];
+  let learning = 0;
+  const handle = createMessageHandler({ ...bridgeConfig, record: false,
+    generate: async ({ operationStatus }) => operationStatus
+      ? 'song status: ' + operationStatus.status
+      : { action: 'sing', song: { title: '示例歌曲' } },
+    resolveReplySong: async () => ({ text: '开始准备', learn: async () => { learning++; return learned.promise; } }),
+    deliver: async (_contact, reply, kind, audio) => {
+      if (kind === 'group') groupReplies.push(reply);
+      else if (!audio) { acknowledging.resolve(); await acknowledge.promise; }
+    },
+  });
+  try {
+    const first = handle(sampleEvent('点歌一', 1));
+    await within(acknowledging.promise, 'first song was not acknowledged');
+    await within(handle(mentionedGroup('点歌二', 2)), 'another scope did not get the song status');
+    assert.deepEqual(groupReplies, ['song status: busy']);
+    acknowledge.resolve();
+    await first;
+    learned.resolve({ text: '学会了', audio: Buffer.from('audio') });
+    await within(handle.idle(), 'song learning was not drained');
+    assert.equal(learning, 1);
+  } finally {
+    acknowledge.resolve();
+    learned.resolve({ text: '学会了', audio: Buffer.from('audio') });
+    await handle.close();
+  }
+});
+
+test('the grounded image turn waits for canceled provisional generation to settle', { timeout: 5_000 }, async () => {
+  const { requireBudget, reserveBudget, setBudget } = await import('../plugin/src/settings.mjs');
+  const usageDate = new Date('2030-02-13T04:00:00Z');
+  const media = Promise.withResolvers();
+  const provisionalStarted = Promise.withResolvers();
+  const provisionalCanceled = Promise.withResolvers();
+  const releaseProvisional = Promise.withResolvers();
+  let reservationHeld = false;
+  let provisionalSignal;
+  const handle = createMessageHandler({ ...bridgeConfig, record: false, imageReplyDelayMs: 0,
+    resolveMedia: () => media.promise,
+    shouldContinue: () => {
+      assert.ok(!provisionalSignal?.aborted || !reservationHeld, 'the provisional turn must release its reservation first');
+      return true;
+    },
+    generate: async ({ imageReplyPhase, signal }) => {
+      if (imageReplyPhase !== 'initial') {
+        await requireBudget(usageDate);
+        return '看到了图片。';
+      }
+      const reservation = await reserveBudget(usageDate);
+      provisionalSignal = signal;
+      const aborted = new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      reservationHeld = true;
+      provisionalStarted.resolve();
+      try {
+        await aborted;
+        provisionalCanceled.resolve();
+        await releaseProvisional.promise;
+        signal.throwIfAborted();
+      } finally {
+        await reservation.release();
+        reservationHeld = false;
+      }
+    },
+    deliver: async () => {},
+  });
+  const event = sampleEvent('看看这张图', 1);
+  event.message.push({ type: 'image', data: { file: 'fixture.png' } });
+  const fullMedia = { text: '看看图片', images: [{ bytes: Buffer.from('fixture'), extension: 'png' }] };
+  await setBudget(100);
+  try {
+    const finished = handle(event).catch((error) => error);
+    await provisionalStarted.promise;
+    media.resolve(fullMedia);
+    await provisionalCanceled.promise;
+    // Let the handler advance past the settled media promise while cancellation is held.
+    await setImmediate();
+    releaseProvisional.resolve();
+    const result = await finished;
+    if (result instanceof Error) throw result;
+    assert.equal(result.reply, '看到了图片。');
+  } finally {
+    media.resolve(fullMedia);
+    releaseProvisional.resolve();
+    await handle.close();
+    await setBudget(null);
+  }
+});
+
 test('nickname wake remains gated by session consent and group allowlist', async () => {
   let groupCalls = 0;
   const handler = createMessageHandler({ owner: '10002', selfId: '10001', groups: ['10004'], record: false,
@@ -192,6 +496,62 @@ test('pausing during generation cancels old replies and queued messages even aft
   assert.equal(delivered, 0);
   await rm(dir, { recursive: true, force: true });
 });
+
+for (const { phase, operations, image, quote, staged } of [
+  { phase: 'model generation', operations: ['model'] },
+  { phase: 'ordinary image resolution', operations: ['image'], image: true },
+  { phase: 'staged image resolution and provisional generation', operations: ['image', 'model'], image: true, staged: true },
+  { phase: 'quoted media resolution', operations: ['quote'], quote: true },
+]) {
+  test('bridge close quietly aborts ' + phase, { timeout: 5_000 }, async () => {
+    const cleanup = new AbortController();
+    const inFlight = new Map(operations.map((operation) => [operation, Promise.withResolvers()]));
+    const stall = async (operation, signal) => {
+      assert.ok(inFlight.has(operation), 'unexpected work: ' + operation);
+      inFlight.get(operation).resolve(signal);
+      const workSignal = signal ? AbortSignal.any([signal, cleanup.signal]) : cleanup.signal;
+      await setTimeout(30_000, undefined, { signal: workSignal });
+      assert.fail('work was not cancelled: ' + operation);
+    };
+    const incoming = sampleEvent('hello', 1);
+    if (image) incoming.message.push({ type: 'image', data: { file: 'slow.png' } });
+    if (quote) incoming.message.unshift({ type: 'reply', data: { id: '42' } });
+    const quotedMedia = { text: '[图片1]', media: [] };
+    const delivered = [], errors = [];
+    const handler = createMessageHandler({ owner: '10002', selfId: '10001', record: false,
+      imageDelayCompensation: Boolean(staged), imageReplyDelayMs: 0, preloadQuote: Boolean(quote),
+      readConversation: quote ? async () => ({ text: 'quoted', quotedMedia }) : null,
+      generate: ({ signal, imageReplyPhase }) => {
+        if (staged) assert.equal(imageReplyPhase, 'initial');
+        return stall('model', signal);
+      },
+      resolveMedia: (item, { signal } = {}) => item === quotedMedia ? stall('quote', signal)
+        : image ? stall('image', signal) : { text: item.text, images: [] },
+      deliver: (...args) => delivered.push(args), onError: (error) => errors.push(error),
+    });
+    const pending = handler(incoming).catch((error) => error);
+    try {
+      const signals = await Promise.all([...inFlight.values()].map(({ promise }) => promise));
+      for (const signal of signals) {
+        assert.ok(signal instanceof AbortSignal, 'in-flight work must receive an AbortSignal');
+        assert.equal(signal.aborted, false);
+      }
+      const start = performance.now();
+      await Promise.race([
+        handler.close(),
+        setTimeout(1000, undefined, { signal: cleanup.signal }).then(() => assert.fail('bridge close exceeded 1000 ms')),
+      ]);
+      assert.ok(performance.now() - start < 1000);
+      assert.ok(signals.every((signal) => signal.aborted && signal.reason.name === 'AbortError'));
+      assert.equal(await pending, null);
+      assert.deepEqual(delivered, []);
+      assert.deepEqual(errors, []);
+    } finally {
+      cleanup.abort();
+      await handler.close();
+    }
+  });
+}
 
 test('social opt-in accumulates whitelisted group unread until a model speaks; owner private remains direct', async () => {
   const delivered = [], prompts = [];

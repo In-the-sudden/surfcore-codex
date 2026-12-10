@@ -45,6 +45,82 @@ test('manual extraction obeys final Unicode character allowance and preserves fa
   assert.equal(await readFile(file, 'utf8'), original);
 });
 
+test('an empty same-day merge processes new records and preserves existing shared recall', async () => {
+  const role = 'empty-merge', sharedText = '有人对练习乐器感兴趣';
+  await seed(role);
+  const { candidates: [prior] } = await extract(role, async ({ message }) => output(
+    candidate([JSON.parse(message).records[0].sourceId], '练习吉他', [], { decision: 'share', summary: sharedText })));
+  await store.addMemory(role, scope, { incoming: '收到' });
+
+  const result = await extract(role, async () => output());
+
+  assert.equal(result.merged, true);
+  assert.equal(result.processed, 1);
+  const status = await store.extractionStatus(role, scope);
+  assert.equal(status.pending, 0);
+  assert.deepEqual(status.todayCandidates.map(({ id }) => id), [prior.id]);
+  assert.equal(status.candidates[0].superseded, false);
+  const recall = await store.memoryRecallPreview(role, 'qq-10003');
+  assert.deepEqual(recall.sharedConcepts.map(({ text }) => text), [sharedText]);
+});
+
+test('partial replacement and append both count retained summaries as stored', async () => {
+  const role = 'partial-merge';
+  await seed(role);
+  await store.addMemory(role, scope, { incoming: '最近开始阅读小说' });
+  const { candidates: [first, retained] } = await extract(role, async ({ message }) => {
+    const [music, reading] = JSON.parse(message).records;
+    return output(candidate([music.sourceId], '甲'.repeat(20)),
+      candidate([reading.sourceId], '乙'.repeat(30), [], { decision: 'share', summary: '有人正在培养阅读习惯' }));
+  });
+  // An outdated share can be derived anew for recall while its stored text still counts toward the cap.
+  const file = join(data, 'characters', role, 'memory-extractions.jsonl');
+  const transaction = JSON.parse(await readFile(file, 'utf8'));
+  transaction.candidates[1].share.sourceDigest = '0'.repeat(64);
+  await writeFile(file, JSON.stringify(transaction) + '\n');
+  const before = await store.extractionStatus(role, scope);
+  assert.equal(before.todayChars, 60);
+  assert.equal(before.todayCandidates[1].share.derived, true);
+
+  const summarize = (chars, parents = []) => async ({ message }) =>
+    output(candidate([JSON.parse(message).records[0].sourceId], '新'.repeat(chars), parents));
+  const overLimit = { message: '摘要超过该对话今日额度，未写入。' };
+  await store.addMemory(role, scope, { incoming: '今天继续练习吉他' });
+  await assert.rejects(extract(role, summarize(61, [first.id])), overLimit);
+  assert.equal((await store.extractionStatus(role, scope)).pending, 1);
+  const { candidates: [replacement] } = await extract(role, summarize(50, [first.id]));
+
+  await store.addMemory(role, scope, { incoming: '今天报名了合唱活动' });
+  await assert.rejects(extract(role, summarize(11)), overLimit);
+  const { candidates: [added] } = await extract(role, summarize(10));
+  const status = await store.extractionStatus(role, scope);
+  assert.equal(status.pending, 0);
+  assert.equal(status.todayChars, 100);
+  assert.equal(status.candidates[0].superseded, true);
+  assert.deepEqual(status.todayCandidates.map(({ id }) => id), [retained.id, replacement.id, added.id]);
+});
+
+test('an empty commit can mark sources processed when retained summaries already exceed the cap', async () => {
+  const role = 'empty-over-limit';
+  await seed(role);
+  const initial = await store.extractionStatus(role, scope);
+  const sourceIds = initial.batch.map(({ sourceId }) => sourceId);
+  // A stored summary can predate quota enforcement.
+  const { candidates: [prior] } = await store.commitExtraction(role, scope, sourceIds,
+    [candidate(sourceIds, '字'.repeat(101))], initial.revision);
+  await store.addMemory(role, scope, { incoming: '收到' });
+  const next = await store.extractionStatus(role, scope);
+  const day = memoryDay(Date.now());
+  const result = await store.commitExtraction(role, scope, next.batch.map(({ sourceId }) => sourceId), [], next.revision,
+    { owner, day }, { day, revision: next.summaryRevision, sourceRevision: next.summarySourceRevision });
+
+  assert.equal(result.processed, 1);
+  const status = await store.extractionStatus(role, scope);
+  assert.equal(status.pending, 0);
+  assert.equal(status.todayChars, 101);
+  assert.deepEqual(status.todayCandidates.map(({ id }) => id), [prior.id]);
+});
+
 test('owner summaries have no daily cap and private source content still cannot cross conversations', async () => {
   await store.createCharacter('owner-private', '# Test');
   const ownerScope = 'qq-' + owner;
@@ -150,6 +226,48 @@ test('legacy summaries count until replaced, while older days do not enter the d
   const tomorrow = await store.extractionStatus('legacy-merge', scope, 10, Date.now() + 86_400_000);
   assert.equal(tomorrow.todayChars, 0);
   assert.deepEqual(tomorrow.todayCandidates, []);
+});
+
+test('an empty daily recompression keeps the current summaries and processes the new source', async () => {
+  const role = 'empty-recompression';
+  await seed(role, 'A short note');
+  const first = await extract(role, async ({ message }) => output(candidate([JSON.parse(message).records[0].sourceId], 'Old note')));
+  await store.addMemory(role, scope, { incoming: 'Nothing to keep' });
+  const result = await extract(role, async () => output());
+  const status = await store.extractionStatus(role, scope);
+  assert.equal(result.processed, 1);
+  assert.equal(status.pending, 0);
+  assert.equal(status.todayChars, 8);
+  assert.deepEqual(status.todayCandidates.map(({ id, event }) => ({ id, event })), [{ id: first.candidates[0].id, event: 'Old note' }]);
+});
+
+test('partial recompression counts preserved summaries in the budget and replaces only referenced parents', async () => {
+  const role = 'partial-recompression';
+  const retained = 'a'.repeat(60);
+  const replaced = 'b'.repeat(20);
+  await seed(role, 'A short note');
+  await store.addMemory(role, scope, { incoming: 'Another short note' });
+  const first = await extract(role, async ({ message }) => {
+    const [a, b] = JSON.parse(message).records;
+    return output(candidate([a.sourceId], retained), candidate([b.sourceId], replaced));
+  });
+  await store.addMemory(role, scope, { incoming: 'The correction' });
+  const generate = (length) => async ({ message }) => {
+    const { records, previousCandidates } = JSON.parse(message);
+    const target = previousCandidates.find(({ event }) => event === replaced);
+    return output(candidate([records[0].sourceId], 'c'.repeat(length), [target.id]));
+  };
+  await assert.rejects(extract(role, generate(41)));
+  const unchanged = await store.extractionStatus(role, scope);
+  assert.equal(unchanged.pending, 1);
+  assert.equal(unchanged.todayChars, 80);
+  assert.deepEqual(unchanged.todayCandidates.map(({ id }) => id), first.candidates.map(({ id }) => id));
+  const result = await extract(role, generate(40));
+  const after = await store.extractionStatus(role, scope);
+  assert.equal(after.todayChars, 100);
+  assert.equal(after.pending, 0);
+  assert.deepEqual(after.todayCandidates.map(({ id }) => id), [first.candidates[0].id, result.candidates[0].id]);
+  assert.equal(after.candidates.find(({ event }) => event === replaced).superseded, true);
 });
 
 test('missing owner and unknown model usage stop manual extraction before making a model request', async () => {

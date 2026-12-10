@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, appendFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readdir, readFile, writeFile, appendFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 const data = await mkdtemp(join(tmpdir(), 'surfcore-extraction-'));
 process.env.SURFCORE_DATA_DIR = data;
@@ -86,6 +87,150 @@ test('changed content fails the commit and an interrupted append remains retryab
   assert.equal((await store.extractionStatus('recovery', 'qq-10002')).pending, 0);
 });
 
+async function readCorruptionBackup(file) {
+  const prefix = basename(file) + '.corrupt-';
+  const files = (await readdir(dirname(file))).filter((name) => name.startsWith(prefix));
+  assert.equal(files.length, 1);
+  assert.match(files[0].slice(prefix.length), /^\d+-[a-f0-9]{8}\.bak$/);
+  return readFile(join(dirname(file), files[0]));
+}
+
+test('recovers a trailing memory record byte-for-byte and preserves the preceding legacy IDs', async () => {
+  const role = 'trailing-memory', scope = 'qq-10002';
+  await store.createCharacter(role, '# Trailing memory');
+  const file = join(data, 'characters', role, scope + '.jsonl');
+  const at = new Date().toISOString();
+  const first = '  ' + JSON.stringify({ at, incoming: 'first' }) + ' \r';
+  const second = JSON.stringify({ at, incoming: 'second' }) + ' \r';
+  const clean = Buffer.from(first + '\n\n' + second + '\n');
+  const partial = Buffer.concat([Buffer.from('{"incoming":"'), Buffer.from([0xe6, 0xb5])]);
+  await writeFile(file, Buffer.concat([clean, partial]));
+
+  const expectedIds = [[0, first], [2, second.trimEnd()]].map(([index, line]) =>
+    createHash('sha256').update(index + ':' + line).digest('hex').slice(0, 24));
+  const { batch } = await store.extractionStatus(role, scope);
+  assert.deepEqual(batch.map(({ sourceId }) => sourceId), expectedIds);
+  assert.deepEqual((await store.readMemory(role, scope)).map(({ id }) => id), expectedIds);
+  assert.deepEqual(await readCorruptionBackup(file), partial);
+  assert.deepEqual(await readFile(file), clean);
+  assert.equal((await store.addMemory(role, scope, { incoming: 'after recovery' })).maintenanceError, undefined);
+  const rows = await store.readMemory(role, scope);
+  assert.deepEqual(rows.map(({ incoming }) => incoming), ['first', 'second', 'after recovery']);
+  assert.deepEqual(rows.slice(0, 2).map(({ id }) => id), expectedIds);
+});
+
+test('adding a memory directly after an interrupted append preserves the new record', async () => {
+  const role = 'append-after-tear', scope = 'qq-10002';
+  await store.createCharacter(role, '# Append after tear');
+  await store.addMemory(role, scope, { incoming: 'before' });
+  const file = join(data, 'characters', role, scope + '.jsonl');
+  const partial = Buffer.from('{"incoming":"interrupted');
+  await appendFile(file, partial);
+
+  assert.equal((await store.addMemory(role, scope, { incoming: 'after' })).maintenanceError, undefined);
+  assert.deepEqual((await store.readMemory(role, scope)).map(({ incoming }) => incoming), ['before', 'after']);
+  assert.deepEqual(await readCorruptionBackup(file), partial);
+});
+
+test('appending preserves valid final memory, schedule and card records missing their newline', async () => {
+  const role = 'missing-journal-newline', scope = 'qq-10002', otherScope = 'qq-10003';
+  await store.createCharacter(role, '# Missing journal newline');
+  await store.addMemory(role, scope, { incoming: 'first' });
+  const [first] = await store.readMemory(role, scope);
+  await store.updateMemoryCard(role, scope, first.id, { event: 'first card' });
+  await store.setExtractionSchedule(role, scope, { attempts: 2 });
+  const directory = join(data, 'characters', role);
+  for (const name of [scope + '.jsonl', 'memory-cards.jsonl', 'memory-extraction-schedule.jsonl']) {
+    const file = join(directory, name);
+    const raw = await readFile(file);
+    assert.equal(raw.at(-1), 0x0a);
+    await writeFile(file, raw.subarray(0, -1));
+  }
+
+  await store.addMemory(role, scope, { incoming: 'second' });
+  const rows = await store.readMemory(role, scope);
+  assert.deepEqual(rows.map(({ incoming }) => incoming), ['first', 'second']);
+  await store.updateMemoryCard(role, scope, rows[1].id, { event: 'second card' });
+  assert.deepEqual((await store.readMemory(role, scope)).map(({ card }) => card.event), ['first card', 'second card']);
+  await store.setExtractionSchedule(role, otherScope, { attempts: 3 });
+  assert.equal((await store.extractionSchedule(role, scope)).attempts, 2);
+  assert.equal((await store.extractionSchedule(role, otherScope)).attempts, 3);
+  assert.ok((await readdir(directory)).every((name) => !name.includes('.corrupt-')));
+});
+
+test('recovers a newline-terminated trailing schedule record without losing another scope', async () => {
+  const role = 'trailing-schedule', scope = 'qq-10002', otherScope = 'qq-group-10003';
+  await store.createCharacter(role, '# Trailing schedule');
+  await store.setExtractionSchedule(role, scope, { attempts: 2, error: 'retry' });
+  await store.setExtractionSchedule(role, otherScope, { attempts: 1 });
+  const before = await store.extractionSchedule(role, scope);
+  const other = await store.extractionSchedule(role, otherScope);
+  const file = join(data, 'characters', role, 'memory-extraction-schedule.jsonl');
+  const clean = await readFile(file);
+  const partial = Buffer.from('{"scope":"qq-10002","attempts":\n\n');
+  await appendFile(file, partial);
+
+  assert.deepEqual(await store.extractionSchedule(role, scope), before);
+  assert.deepEqual(await readCorruptionBackup(file), partial);
+  assert.deepEqual(await readFile(file), clean);
+  await store.setExtractionSchedule(role, scope, { attempts: 3, error: null });
+  assert.deepEqual(await store.extractionSchedule(role, scope), { ...before, attempts: 3, error: null });
+  assert.deepEqual(await store.extractionSchedule(role, otherScope), other);
+});
+
+test('middle corruption leaves memory and extraction schedule journals untouched', async () => {
+  const role = 'middle-corruption', scope = 'qq-10002';
+  await store.createCharacter(role, '# Middle corruption');
+  const directory = join(data, 'characters', role);
+  const memory = join(directory, scope + '.jsonl');
+  const schedule = join(directory, 'memory-extraction-schedule.jsonl');
+  const row = JSON.stringify({ at: new Date().toISOString(), incoming: 'valid' }) + '\n';
+  const entry = JSON.stringify({ scope, attempts: 1 }) + '\n';
+  const corrupt = '{"incomplete":\n';
+  await writeFile(memory, row + corrupt + row);
+  await writeFile(schedule, entry + corrupt + entry);
+  const files = (await readdir(directory)).sort();
+
+  await assert.rejects(store.readMemory(role, scope), /记忆记录损坏，请检查数据后重试。/);
+  await assert.rejects(store.extractionStatus(role, scope), /记忆记录损坏，请检查数据后重试。/);
+  await assert.rejects(store.addMemory(role, scope, { incoming: 'must not append' }), /记忆记录损坏，请检查数据后重试。/);
+  await assert.rejects(store.extractionSchedule(role, scope), /提炼调度记录损坏，已停止自动提炼。/);
+  assert.equal(await readFile(memory, 'utf8'), row + corrupt + row);
+  assert.equal(await readFile(schedule, 'utf8'), entry + corrupt + entry);
+  assert.deepEqual((await readdir(directory)).sort(), files);
+});
+
+test('recovers an incomplete first memory card and allows a new card to be written', async () => {
+  const role = 'trailing-card', scope = 'qq-10002';
+  await store.createCharacter(role, '# Trailing card');
+  await store.addMemory(role, scope, { incoming: 'with a card' });
+  const file = join(data, 'characters', role, 'memory-cards.jsonl');
+  const partial = Buffer.from('{"who":"断开的卡片');
+  await writeFile(file, partial);
+
+  const [row] = await store.readMemory(role, scope);
+  assert.equal(row.card, undefined);
+  assert.deepEqual(await readCorruptionBackup(file), partial);
+  assert.equal((await readFile(file)).length, 0);
+  await store.updateMemoryCard(role, scope, row.id, { event: 'new card' });
+  assert.equal((await store.readMemory(role, scope))[0].card.event, 'new card');
+});
+
+test('recall of shared and private memories repairs the common card journal only once', async () => {
+  const role = 'shared-and-private-recovery', scope = 'qq-10002';
+  await store.createCharacter(role, '# Shared and private recovery');
+  await store.addMemory(role, 'shared', { note: 'shared' });
+  await store.addMemory(role, scope, { incoming: 'private' });
+  const file = join(data, 'characters', role, 'memory-cards.jsonl');
+  const partial = Buffer.from('{"event":"partial');
+  await writeFile(file, partial);
+
+  const preview = await store.memoryRecallPreview(role, scope, { includeShared: true });
+  assert.deepEqual(preview.shared.map(({ note }) => note), ['shared']);
+  assert.deepEqual(preview.recent.map(({ incoming }) => incoming), ['private']);
+  assert.deepEqual(await readCorruptionBackup(file), partial);
+});
+
 test('model-filled fields reach memory cards and same-group recall without sharing the named actor', async () => {
   await store.createCharacter('model-memory', '# Memory');
   const scope = 'qq-group-10003', destination = 'qq-group-10004';
@@ -158,12 +303,12 @@ test('fenced JSON and surrounding text normalize optional kind and tags', () => 
   assert.throws(() => parseExtraction('```json\n{broken}\n```'), /JSON/);
 });
 
-test('daily character budget processes a fitting prefix and preserves the remaining source', async () => {
+test('the requested record limit controls batch size independently of daily output', async () => {
   const role = 'prefix-budget', scope = 'qq-10002';
   await store.createCharacter(role, '# Prefix');
   await store.addMemory(role, scope, { incoming: '😀'.repeat(60) });
   await store.addMemory(role, scope, { incoming: '二'.repeat(60) });
-  const result = await extractMemoryBatch(role, scope, { generate: async ({ message }) => {
+  const result = await extractMemoryBatch(role, scope, { limit: 1, generate: async ({ message }) => {
     const { records } = JSON.parse(message);
     assert.equal(records.length, 1);
     return JSON.stringify({ candidates: [{ sourceIds: [records[0].sourceId], who: '', event: '一'.repeat(50), feeling: '', importance: 1,
@@ -174,9 +319,116 @@ test('daily character budget processes a fitting prefix and preserves the remain
   assert.equal(result.remaining, 50);
   assert.equal(result.candidates[0].kind, 'fact');
   assert.deepEqual(result.candidates[0].tags, ['标签']);
+  const second = await extractMemoryBatch(role, scope, { generate: async ({ message }) => {
+    assert.equal(JSON.parse(message).records.length, 1);
+    return '{"candidates":[]}';
+  } });
+  assert.equal(second.processed, 1);
+  assert.equal(second.pending, 0);
+  assert.equal(second.remaining, 50);
+});
+
+test('raw input does not consume the daily allowance for written summaries', async () => {
+  const role = 'large-raw-input', scope = 'qq-10002';
+  await store.createCharacter(role, '# Large raw input');
+  const text = 'x'.repeat(650) + 'end of long message';
+  await store.addMemory(role, scope, { incoming: text });
+  await store.addMemory(role, scope, { incoming: 'short follow-up' });
   let calls = 0;
-  await assert.rejects(extractMemoryBatch(role, scope, { generate: async () => { calls++; return '{"candidates":[]}'; } }), /额度/);
-  assert.equal(calls, 0);
+  const result = await extractMemoryBatch(role, scope, { generate: async ({ message }) => {
+    calls++;
+    const input = JSON.parse(message);
+    assert.equal(input.maxChars, 100);
+    assert.deepEqual(input.records.map((record) => record.incoming), [text, 'short follow-up']);
+    return JSON.stringify({ candidates: [{ sourceIds: input.records.map((record) => record.sourceId), who: '', event: 'Short summary', feeling: '', importance: 1 }] });
+  } });
+  assert.equal(calls, 1);
+  assert.equal(result.processed, 2);
+  assert.equal(result.pending, 0);
+  assert.equal(result.todayChars, 'Short summary'.length);
+});
+
+
+test('an unusually large source is read in full before it is marked processed', async () => {
+  const role = 'chunked-input', scope = 'qq-10002';
+  await store.createCharacter(role, '# Chunked raw input');
+  const incoming = 'abcdefghijklmnopqrstuvwxyz'.repeat(1200) + 'the end';
+  await store.addMemory(role, scope, { incoming });
+  await store.addMemory(role, scope, { incoming: 'short follow-up' });
+  const generate = async ({ message }) => {
+    const input = JSON.parse(message);
+    assert.deepEqual(input.records.map((record) => record.incoming), ['short follow-up']);
+    return '{"candidates":[]}';
+  };
+  assert.equal((await extractMemoryBatch(role, scope, { generate })).pending, 1);
+  const fragments = [];
+  let synthesisCalls = 0;
+  const result = await extractMemoryBatch(role, scope, { generate: async ({ message }) => {
+    const input = JSON.parse(message);
+    if (input.sourceFragment) {
+      assert.ok(Buffer.byteLength(message) <= 24 * 1024);
+      assert.equal(input.sourceFragment.index, fragments.length + 1);
+      fragments.push(input.sourceFragment.jsonExcerpt);
+      return '{"candidates":[]}';
+    }
+    synthesisCalls++;
+    assert.ok(fragments.length >= 2 && fragments.length <= 4);
+    assert.equal(input.fragmentNotes.length, fragments.length);
+    assert.equal(JSON.parse(fragments.join('')).incoming, incoming);
+    assert.equal(input.maxChars, 100);
+    return JSON.stringify({ candidates: [{ sourceIds: [input.sourceId], who: '', event: 'Short summary', feeling: '', importance: 1 }] });
+  } });
+  assert.equal(synthesisCalls, 1);
+  assert.equal(result.processed, 1);
+  assert.equal(result.pending, 0);
+});
+
+test('an unsuccessful fragment leaves the complete source pending', async () => {
+  const role = 'failed-fragment', scope = 'qq-10002';
+  await store.createCharacter(role, '# Failed fragment');
+  await store.addMemory(role, scope, { incoming: 'x'.repeat(30_000) });
+  let calls = 0;
+  await assert.rejects(extractMemoryBatch(role, scope, { generate: async ({ message }) => {
+    const input = JSON.parse(message);
+    assert.ok(input.sourceFragment);
+    if (++calls === 2) throw new Error('fake fragment failure');
+    return '{"candidates":[]}';
+  } }), /fake fragment failure/);
+  assert.equal(calls, 2);
+  assert.equal((await store.extractionStatus(role, scope)).pending, 1);
+});
+
+
+test('very large pending sources cannot hide a later short record beyond the first twenty', async () => {
+  const role = 'extreme-input', scope = 'qq-10002';
+  await store.createCharacter(role, '# Extreme raw input');
+  for (let i = 0; i < 21; i++) await store.addMemory(role, scope, { incoming: 'x'.repeat(100_000) });
+  await store.addMemory(role, scope, { incoming: 'short follow-up' });
+  let calls = 0;
+  const result = await extractMemoryBatch(role, scope, { limit: 1, generate: async ({ message }) => {
+    calls++;
+    assert.equal(JSON.parse(message).records[0].incoming, 'short follow-up');
+    return '{"candidates":[]}';
+  } });
+  assert.equal(result.processed, 1);
+  assert.equal(result.pending, 21);
+  await assert.rejects(extractMemoryBatch(role, scope, { generate: async () => { calls++; } }),
+    /\u5206\u6bb5\u63d0\u70bc\u4e0a\u9650/);
+  assert.equal(calls, 1);
+  assert.equal((await store.extractionStatus(role, scope)).pending, 21);
+});
+
+test('revocation between fragment requests stops further model calls and commit', async () => {
+  const role = 'revoked-fragment', scope = 'qq-10002';
+  await store.createCharacter(role, '# Revoked fragment');
+  await store.addMemory(role, scope, { incoming: 'x'.repeat(30_000) });
+  let calls = 0, approved = true;
+  await assert.rejects(extractMemoryBatch(role, scope, { canCommit: () => approved, generate: async () => {
+    calls++;
+    approved = false;
+    return '{"candidates":[]}';
+  } }), /\u53d6\u6d88/);
+  assert.equal(calls, 1);
   assert.equal((await store.extractionStatus(role, scope)).pending, 1);
 });
 
@@ -221,7 +473,7 @@ test('pending summaries include latest timestamps and run-all obeys caps while i
   const role = 'all-pending';
   await store.createCharacter(role, '# All pending');
   for (let index = 0; index < 3; index++) await store.addMemory(role, 'codex', { incoming: '待处理' });
-  await store.addMemory(role, 'qq-10002', { incoming: '长'.repeat(101) });
+  await store.addMemory(role, 'qq-10002', { incoming: 'x'.repeat(100_000) });
   await store.addMemory(role, 'qq-10003', { incoming: '短' });
   await store.addMemory(role, 'shared', { note: '手记' });
   const before = await listPendingExtractions(role);

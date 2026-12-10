@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const data = await mkdtemp(join(tmpdir(), 'surfcore-media-'));
 process.env.SURFCORE_DATA_DIR = data;
@@ -286,6 +287,41 @@ test('refreshes expired official QQ image URLs with the matching OneBot download
     assert(downloads.every(([host]) => host === 'multimedia.nt.qq.com.cn'));
   } finally { globalThis.fetch = previous; }
 });
+
+for (const transport of ['image CDN', 'video CDN', 'OneBot get_image']) {
+  test('media cancellation stops an in-flight ' + transport + ' request', { timeout: 3_000 }, async (t) => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers();
+    const cleanup = new AbortController();
+    const stall = async ({ signal } = {}) => {
+      started.resolve(signal);
+      const workSignal = signal ? AbortSignal.any([signal, cleanup.signal]) : cleanup.signal;
+      await delay(30_000, undefined, { signal: workSignal });
+      return new Response(null, { status: 404 });
+    };
+    const download = transport !== 'OneBot get_image';
+    const type = transport === 'video CDN' ? 'video' : 'image';
+    const data = download ? { url: 'https://gchat.qpic.cn/slow' } : { file: 'slow.png' };
+    t.mock.method(globalThis, 'fetch', (_, options) => stall(options));
+    const incoming = parseMediaSegments([{ type, data }]);
+    const pending = resolveMessageMedia(incoming, (action, _, options) => {
+      assert.equal(action, 'get_image');
+      return stall(options);
+    }, { signal: controller.signal });
+    pending.catch(() => {});
+    try {
+      const requestSignal = await started.promise;
+      assert.ok(requestSignal instanceof AbortSignal);
+      assert.equal(requestSignal.aborted, false);
+      controller.abort(new DOMException('bridge closed', 'AbortError'));
+      assert.equal(requestSignal.aborted, true);
+      await assert.rejects(pending, (error) => error === controller.signal.reason);
+    } finally {
+      cleanup.abort();
+      await pending.catch(() => {});
+    }
+  });
+}
 
 test('does not reuse an unchanged key or send a key to another host or path', async () => {
   const previous = globalThis.fetch;

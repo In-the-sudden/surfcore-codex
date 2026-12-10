@@ -117,8 +117,9 @@ async function testPreloadedQuote() {
       reads.push(source);
       return { text: '引用文本', quotedMedia: { messageId: '-42', text: '引用动图', media: [] } };
     },
-    resolveMedia: async (incoming, options) => {
+    resolveMedia: async (incoming, { signal, ...options }) => {
       if (incoming.messageId !== '-42') return { text: incoming.text, images: [currentImage], stickers: [currentImage] };
+      assert.ok(signal instanceof AbortSignal);
       assert.deepEqual(options, {
         attachmentOffset: 1, stickerOffset: 1, maxImages: 3, maxTotalImageBytes: 8 * 1024 * 1024 - 1024,
       });

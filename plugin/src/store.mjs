@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFile, copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, copyFile, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dataDirectory, roleStorageDirectory, withRoleStorageLock } from './role-storage.mjs';
@@ -23,6 +23,7 @@ const DEFAULT_MEMORY_CAPACITY = 200;
 const MAX_AUTO_SNAPSHOTS = 20;
 const DEFAULT_MEMORY_TARGET = 160;
 const MEMORY_PROTECTION_DAYS = 7;
+const MEMORY_JOURNAL_ERROR = '记忆记录损坏，请检查数据后重试。';
 const NARRATIVE_LEVELS = ['清晰', '较清楚', '模糊', '印象', '遗忘'];
 export const MEMORY_KINDS = ['fact', 'preference', 'event', 'plan', 'relation'];
 
@@ -38,13 +39,63 @@ function cardFields(card) {
   return { who: card.who, event: card.event, feeling: card.feeling, ...normalizeMemoryMetadata(card) };
 }
 
-async function optionalRead(file) {
+async function optionalRead(file, encoding = 'utf8') {
   try {
-    return await readFile(file, 'utf8');
+    return await readFile(file, encoding);
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+async function replaceJsonl(file, bytes) {
+  const temp = file + '.recovery-' + randomUUID() + '.tmp';
+  const handle = await open(temp, 'wx', 0o600);
+  try {
+    await handle.writeFile(bytes).finally(() => handle.close());
+    await rename(temp, file);
+  } finally { await rm(temp, { force: true }); }
+}
+
+async function readJsonlWithTrailingRecovery(file, errorMessage) {
+  const raw = await optionalRead(file, null);
+  if (!raw?.length) return [];
+  const lines = raw.toString('utf8').split('\n');
+  const last = lines.findLastIndex((line) => line.trim());
+  const entries = [];
+  for (let index = 0; index <= last; index++) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    try {
+      entries.push({ record: JSON.parse(line), line, index });
+    } catch {
+      if (index !== last) throw new Error(errorMessage);
+
+      // Slice at the last good line break to retain exact bytes, even for torn UTF-8.
+      let end = 0;
+      const lastGood = entries.at(-1)?.index ?? -1;
+      for (let i = 0; i <= lastGood; i++) end = raw.indexOf(0x0a, end) + 1;
+      const backup = file + '.corrupt-' + Date.now() + '-' + randomUUID().slice(0, 8) + '.bak';
+      await writeFile(backup, raw.subarray(end), { flag: 'wx', mode: 0o600 });
+      await replaceJsonl(file, raw.subarray(0, end));
+    }
+  }
+  return entries;
+}
+
+async function appendJsonlRecord(file, record) {
+  const line = JSON.stringify(record) + '\n';
+  const handle = await open(file, 'a+', 0o600);
+  try {
+    const { size } = await handle.stat();
+    let separator = '';
+    if (size) {
+      const lastByte = Buffer.alloc(1);
+      await handle.read(lastByte, 0, 1, size - 1);
+      if (lastByte[0] !== 0x0a) separator = '\n';
+    }
+    await handle.appendFile(separator + line);
+  } finally { await handle.close(); }
 }
 
 export function cleanText(value, max, label) {
@@ -191,7 +242,16 @@ function journalPath(id, scope) {
 
 async function addMemory(id, scope, record) {
   await loadPersona(id);
-  await appendFile(journalPath(id, scope), JSON.stringify({ ...record, id: randomUUID(), at: new Date().toISOString() }) + '\n', { mode: 0o600 });
+  const file = journalPath(id, scope);
+  const last = (await readJsonlWithTrailingRecovery(file, MEMORY_JOURNAL_ERROR)).at(-1);
+  const row = { ...record, id: randomUUID(), at: new Date().toISOString() };
+  if (last?.record && !last.record.id && last.line !== last.line.trimEnd()) {
+    // Preserve the legacy ID as this row moves from the end to the middle.
+    const raw = await readFile(file);
+    const text = raw.toString('utf8');
+    const end = raw.length - Buffer.byteLength(text.slice(text.trimEnd().length));
+    await replaceJsonl(file, Buffer.concat([raw.subarray(0, end), Buffer.from('\n' + JSON.stringify(row) + '\n')]));
+  } else await appendJsonlRecord(file, row);
   try { return { maintenance: await maintainNarrative(id) }; }
   catch (error) { return { maintenanceError: '记忆已保存，但容量维护失败：' + error.message }; }
 }
@@ -201,12 +261,11 @@ function recordId(record, line, index) {
 }
 
 async function memoryRows(id, scope) {
-  const raw = await optionalRead(journalPath(id, scope));
-  if (!raw) return [];
-  return raw.trimEnd().split('\n').map((line, index) => {
-    const record = JSON.parse(line);
-    return { ...record, id: recordId(record, line, index) };
-  });
+  const entries = await readJsonlWithTrailingRecovery(journalPath(id, scope), MEMORY_JOURNAL_ERROR);
+  // Legacy journals trimmed trailing whitespace before deriving the last row's ID.
+  return entries.map(({ record, line, index }, position) => ({
+    ...record, id: recordId(record, position === entries.length - 1 ? line.trimEnd() : line, index),
+  }));
 }
 
 // A completed batch is recorded on a single line, so retrying after a failure
@@ -282,7 +341,7 @@ function effectiveSharing(candidate, sources) {
   return summary ? { version: 1, summary, sourceDigest, derived: true } : null;
 }
 
-async function extractionStatusInternal(id, scope, limit = 10, now = Date.now()) {
+async function extractionStatusInternal(id, scope, limit = 10, now = Date.now(), selectBatch = null) {
   await loadPersona(id);
   if (scope === 'shared') throw new Error('共享手记不能自动提炼。');
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20) throw new Error('批处理数量无效。');
@@ -307,12 +366,14 @@ async function extractionStatusInternal(id, scope, limit = 10, now = Date.now())
   const storedTodayCandidates = storedCandidates.filter((candidate) => !candidate.superseded && typeof candidate.at === 'string' && memoryDay(candidate.at) === today);
   const todayChars = storedTodayCandidates.reduce((sum, candidate) => sum + memoryCandidateChars(candidate), 0);
   const pending = rows.filter((row) => !done.has(row.id) && (typeof row.incoming === 'string' || typeof row.reply === 'string'));
-  const batch = pending.slice(0, limit).map(sourceRecord);
+  const batch = selectBatch
+    ? selectBatch((function* () { for (const row of pending) yield sourceRecord(row); })(), limit)
+    : pending.slice(0, limit).map(sourceRecord);
   const pendingTimes = pending.map((row) => row.at).filter((at) => Number.isFinite(Date.parse(at))).sort((a, b) => Date.parse(a) - Date.parse(b));
   const pendingSummary = { scope, pending: pending.length, firstPendingAt: pendingTimes[0] ?? null, lastPendingAt: pendingTimes.at(-1) ?? null };
   return { ...pendingSummary, pendingSummary, processed: done.size, lastProcessedAt: transactions.at(-1)?.at ?? null, todayChars, batch,
     revision: createHash('sha256').update(JSON.stringify(batch)).digest('hex'),
-    todayCandidates, summaryRevision: createHash('sha256').update(JSON.stringify(storedTodayCandidates.map((candidate) => ({ ...candidate,
+    todayCandidates, storedTodayCandidates, summaryRevision: createHash('sha256').update(JSON.stringify(storedTodayCandidates.map((candidate) => ({ ...candidate,
       shareRevoked: revoked.has(candidate.id) || (candidate.ancestorCandidateIds || []).some((ancestorId) => revoked.has(ancestorId)),
     })))).digest('hex'),
     summarySourceRevision: createHash('sha256').update(JSON.stringify(todayCandidates.map((candidate) => candidate.sourceIds.map((sourceId) => {
@@ -324,11 +385,10 @@ async function extractionStatusInternal(id, scope, limit = 10, now = Date.now())
 async function extractionScheduleInternal(id, scope) {
   await loadPersona(id);
   if (scope === 'shared' || !scopePattern.test(scope)) throw new Error('请选择具体对话范围。');
-  const raw = await optionalRead(join(roleDir(id), 'memory-extraction-schedule.jsonl'));
+  const entries = await readJsonlWithTrailingRecovery(join(roleDir(id), 'memory-extraction-schedule.jsonl'),
+    '提炼调度记录损坏，已停止自动提炼。');
   let found = null;
-  for (const line of raw?.split('\n').filter(Boolean) ?? []) {
-    let item;
-    try { item = JSON.parse(line); } catch { throw new Error('提炼调度记录损坏，已停止自动提炼。'); }
+  for (const { record: item } of entries) {
     if (item.scope === scope) found = item;
   }
   return { scope, firstPendingAt: typeof found?.firstPendingAt === 'string' ? found.firstPendingAt : null,
@@ -348,7 +408,7 @@ async function setExtractionScheduleInternal(id, scope, patch) {
     error: patch.error === undefined ? current.error : patch.error,
     attempts: patch.attempts === undefined ? current.attempts : patch.attempts,
     at: new Date().toISOString() };
-  await appendFile(join(roleDir(id), 'memory-extraction-schedule.jsonl'), JSON.stringify(next) + '\n', { mode: 0o600 });
+  await appendJsonlRecord(join(roleDir(id), 'memory-extraction-schedule.jsonl'), next);
   return next;
 }
 
@@ -419,15 +479,19 @@ async function commitExtractionInternal(id, scope, sourceIds, candidates, revisi
     }
     return result;
   });
+  const replacedIds = new Set(clean.flatMap((candidate) => candidate.previousCandidateIds || []));
+  const replaces = merge ? previous.filter((candidate) => replacedIds.has(candidate.id)).map((candidate) => candidate.id) : [];
   if (daily) {
     const day = memoryDay(Date.now());
     if (daily.day !== day) throw new Error('日期已变化，请重新提炼。');
     const policy = dailyMemoryLimit({ scope, owner: daily.owner,
       activeDays: (await memoryActivityDatesInternal(id, scope)).map(memoryDay), today: day });
     const chars = clean.reduce((sum, candidate) => sum + memoryCandidateChars(candidate), 0);
-    if (policy.limit !== null && (merge ? 0 : status.todayChars) + chars > policy.limit) throw new Error('摘要超过该对话今日额度，未写入。');
+    const retainedChars = status.storedTodayCandidates.filter((candidate) => !replacedIds.has(candidate.id))
+      .reduce((sum, candidate) => sum + memoryCandidateChars(candidate), 0);
+    if (policy.limit !== null && chars > 0 && retainedChars + chars > policy.limit) throw new Error('摘要超过该对话今日额度，未写入。');
   }
-  const transaction = { version: 1, scope, sourceIds, candidates: clean, ...(merge ? { replaces: previous.map((candidate) => candidate.id) } : {}), at: new Date().toISOString() };
+  const transaction = { version: 1, scope, sourceIds, candidates: clean, ...(replaces.length ? { replaces } : {}), at: new Date().toISOString() };
   const file = join(roleDir(id), 'memory-extractions.jsonl');
   const existing = await optionalRead(file);
   let prefix = '\n';
@@ -441,10 +505,10 @@ async function commitExtractionInternal(id, scope, sourceIds, candidates, revisi
 }
 
 async function memoryCards(id) {
-  const raw = await optionalRead(join(roleDir(id), 'memory-cards.jsonl'));
+  const entries = await readJsonlWithTrailingRecovery(join(roleDir(id), 'memory-cards.jsonl'),
+    '记忆卡片记录损坏，请检查数据后重试。');
   const cards = new Map();
-  for (const line of raw?.trim().split('\n').filter(Boolean) ?? []) {
-    const card = JSON.parse(line);
+  for (const { record: card } of entries) {
     cards.set(card.scope + ':' + card.memoryId, card);
   }
   return cards;
@@ -486,7 +550,7 @@ async function updateMemoryCard(id, scope, memoryId, fields) {
   const importance = fields.importance ?? previous?.importance ?? 1;
   if (![1, 2, 3].includes(importance)) throw new Error('记忆重要程度无效。');
   card.importance = importance;
-  await appendFile(join(roleDir(id), 'memory-cards.jsonl'), JSON.stringify(card) + '\n', { mode: 0o600 });
+  await appendJsonlRecord(join(roleDir(id), 'memory-cards.jsonl'), card);
   return card;
 }
 
@@ -696,7 +760,9 @@ async function memoryInventory(id) {
   const flags = await reinforcementFor(id);
   const cards = await memoryCards(id);
   const compression = await memoryCompressionStates(id);
-  const groups = await Promise.all(scopes.map(async (scope) => ({ scope, rows: await memoryRows(id, scope) })));
+  const groups = [];
+  // Each read can repair a file; finish it under the storage lock before advancing.
+  for (const scope of scopes) groups.push({ scope, rows: await memoryRows(id, scope) });
   return { flags, cards, compression, groups };
 }
 
@@ -1005,10 +1071,8 @@ async function memoryRecallPreview(id, scope, { includeShared = false } = {}) {
   if (scope === 'shared') throw new Error('请选择一个对话范围预览召回。');
   if (typeof includeShared !== 'boolean') throw new Error('共享手记选项无效。');
   const limits = { shared: 12, recent: 10 };
-  const [shared, recent] = await Promise.all([
-    includeShared ? readMemory(id, 'shared', { limit: limits.shared, maxDays: Infinity }) : [],
-    readMemory(id, scope, { limit: limits.recent }),
-  ]);
+  const shared = includeShared ? await readMemory(id, 'shared', { limit: limits.shared, maxDays: Infinity }) : [];
+  const recent = await readMemory(id, scope, { limit: limits.recent });
   const selected = new Set([...shared.map((row) => 'shared:' + row.id), ...recent.map((row) => scope + ':' + row.id)]);
   const narrative = (await narrativeInventory(id)).filter((item) => selected.has(item.scope + ':' + item.memoryId) && item.text)
     .map(({ scope: sourceScope, memoryId, text, clarity, clarityReason }) => ({ scope: sourceScope, memoryId, text, clarity, clarityReason }));
@@ -1047,7 +1111,10 @@ export const setMemoryStrengthStored = (...args) => withStorage(() => setMemoryS
 export const updateMemoryWeightStored = (...args) => withStorage(() => updateMemoryWeight(...args));
 export const updateMemoryArchiveStored = (...args) => withStorage(() => updateMemoryArchive(...args));
 export const updateMemoryCardStored = (...args) => withStorage(() => updateMemoryCard(...args));
-export const extractionStatus = (...args) => withStorage(() => extractionStatusInternal(...args));
+export const extractionStatus = (...args) => withStorage(async () => {
+  const { storedTodayCandidates, ...status } = await extractionStatusInternal(...args);
+  return status;
+});
 export const extractionScopeSummaries = (...args) => withStorage(() => extractionScopeSummariesInternal(...args));
 export const memoryCloud = (...args) => withStorage(() => memoryCloudInternal(...args));
 export const commitExtraction = (...args) => withStorage(() => commitExtractionInternal(...args));

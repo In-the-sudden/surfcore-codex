@@ -10,6 +10,7 @@
   <script src="/panel.js" defer></script>
   <script src="/qq.js" defer></script>
   <script src="/memory-cloud.js" defer></script>
+  <script src="/update.js" defer></script>
 </head>
 <body>
   <svg class="bg-waves" aria-hidden="true" viewBox="0 0 1200 720" preserveAspectRatio="none">
@@ -717,6 +718,7 @@
           <button type="button" class="subtab is-active" data-sub="engine">语音引擎管理</button>
           <button type="button" class="subtab" data-sub="budget">额度保护</button>
           <button type="button" class="subtab" data-sub="storage">存储位置与迁移</button>
+          <button type="button" class="subtab" data-sub="updates">版本与更新</button>
         </div>
 
         <div class="subpanel" data-subpanel="system:engine">
@@ -813,6 +815,23 @@
               <p class="hint">请选择空目录。迁移前请关闭旧版面板、QQ 桥接和旧版 Codex 角色会话，避免继续写入原位置。原文件保留为备份。</p>
               <p class="hint">人格卡的最新版本记录在 persona-versions.jsonl 中，可用「角色 → 下载当前人格卡」导出最新内容。</p>
             </details>
+          </div>
+        </div>
+        <div class="subpanel" data-subpanel="system:updates" hidden>
+          <div class="sl-card">
+            <h2>SurfCore 更新</h2>
+            <div class="metrics">
+              <div><small>当前版本</small><strong id="update-installed">—</strong></div>
+              <div><small>可用稳定版本</small><strong id="update-available">—</strong></div>
+            </div>
+            <label class="check"><input id="update-auto" type="checkbox" disabled>自动检查并暂存稳定更新</label>
+            <div class="actions">
+              <button id="update-check" type="button" class="secondary" disabled>检查更新</button>
+              <button id="update-stage" type="button" disabled>下载并在下次启动安装</button>
+            </div>
+            <p class="hint">更新会在所有独立运行时进程退出后的下次启动尝试生效。当前会话和 QQ 桥接可继续运行。</p>
+            <p id="update-state" role="status" aria-live="polite"></p>
+            <p id="update-rollback" role="status"></p>
           </div>
         </div>
       </section>

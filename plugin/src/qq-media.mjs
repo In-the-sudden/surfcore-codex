@@ -124,7 +124,7 @@ function isInside(directory, file) {
   return Boolean(path && path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path));
 }
 
-async function localBytes(value, maxBytes) {
+async function localBytes(value, maxBytes, signal) {
   try {
     const configuredRoot = snowLumaDirectory();
     const root = await realpath(configuredRoot);
@@ -137,7 +137,7 @@ async function localBytes(value, maxBytes) {
     try {
       const chunks = [];
       let length = 0;
-      for await (const chunk of handle.createReadStream({ start: 0, end: maxBytes, autoClose: false })) {
+      for await (const chunk of handle.createReadStream({ start: 0, end: maxBytes, autoClose: false, signal })) {
         length += chunk.length;
         if (length > maxBytes) return null;
         chunks.push(chunk);
@@ -149,7 +149,7 @@ async function localBytes(value, maxBytes) {
   } catch { return null; }
 }
 
-async function imageBytes(data) {
+async function imageBytes(data, signal) {
   const value = data?.base64 ?? data?.data ?? data?.file;
   if (typeof value !== 'string') return null;
   const encoded = value.startsWith('base64://') ? value.slice(9)
@@ -159,14 +159,14 @@ async function imageBytes(data) {
     const image = decodeImage(Buffer.from(encoded, 'base64'));
     if (image) return image;
   }
-  const bytes = isAbsolute(value) ? await localBytes(value, MAX_IMAGE_BYTES) : null;
+  const bytes = isAbsolute(value) ? await localBytes(value, MAX_IMAGE_BYTES, signal) : null;
   return bytes ? decodeImage(bytes) : null;
 }
 
-async function audioBytes(data) {
+async function audioBytes(data, signal) {
   const value = data?.base64 ?? data?.data ?? data?.file;
   if (typeof value !== 'string') return null;
-  if (isAbsolute(value)) return localBytes(value, MAX_AUDIO_BYTES);
+  if (isAbsolute(value)) return localBytes(value, MAX_AUDIO_BYTES, signal);
   const encoded = value.startsWith('base64://') ? value.slice(9) : value;
   if (encoded.length > Math.ceil(MAX_AUDIO_BYTES / 3) * 4 + 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return null;
   return Buffer.from(encoded, 'base64');
@@ -303,10 +303,11 @@ async function fetchImage(value, { market = false, readImageKeys, deadline }) {
   return bytes ? decodeImage(bytes) : null;
 }
 
-async function fetchVideo(url) {
+async function fetchVideo(url, signal) {
   const safe = safeImageUrl(url);
   if (!safe) return null;
-  const response = await fetch(safe, { redirect: 'error', signal: AbortSignal.timeout(30_000) });
+  const timeout = AbortSignal.timeout(30_000);
+  const response = await fetch(safe, { redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   const limit = 30 * 1024 * 1024;
   if (!response.ok || Number(response.headers.get('content-length') || 0) > limit) return null;
   const chunks = [];
@@ -321,8 +322,9 @@ async function fetchVideo(url) {
 
 export async function resolveMessageMedia(incoming, oneBotAction, {
   transcribe = recognizeSpeech, attachmentOffset = 0, stickerOffset = 0,
-  maxImages = MAX_IMAGES, maxTotalImageBytes = MAX_TOTAL_IMAGE_BYTES, onImagesReady,
+  maxImages = MAX_IMAGES, maxTotalImageBytes = MAX_TOTAL_IMAGE_BYTES, onImagesReady, signal,
 } = {}) {
+  signal?.throwIfAborted();
   maxImages = Math.min(maxImages, MAX_IMAGES);
   maxTotalImageBytes = Math.min(maxTotalImageBytes, MAX_TOTAL_IMAGE_BYTES);
   let text = incoming.text;
@@ -330,12 +332,22 @@ export async function resolveMessageMedia(incoming, oneBotAction, {
   const stickers = [];
   let currentKeys;
   let imageDeadline;
-  const readImageKeys = () => currentKeys ??= Promise.resolve()
-    .then(() => oneBotAction('get_rkey', {}, { timeout: 5_000 }))
-    .catch(() => []);
-  const downloadImage = (url, options = {}) => fetchImage(url, {
-    ...options, readImageKeys, deadline: imageDeadline ??= AbortSignal.timeout(180_000),
-  });
+  const tryMedia = async (work) => {
+    signal?.throwIfAborted();
+    let result;
+    try { result = await work(); } catch { /* Optional attachment unavailable. */ }
+    signal?.throwIfAborted();
+    return result;
+  };
+  const action = (name, body, options) => oneBotAction(name, body, signal ? { ...options, signal } : options);
+  const readImageKeys = () => currentKeys ??= tryMedia(() => action('get_rkey', {}, { timeout: 5_000 }));
+  const downloadImage = (url, options = {}) => {
+    if (!imageDeadline) {
+      const timeout = AbortSignal.timeout(180_000);
+      imageDeadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    }
+    return tryMedia(() => fetchImage(url, { ...options, readImageKeys, deadline: imageDeadline }));
+  };
   let totalBytes = 0;
   const markers = new Set((incoming.media ?? []).filter((item) => item.type === 'image').map((item) => item.marker));
   text = text.replace(/\[图片(\d+)\]/g, (marker, number) => markers.has(marker) ? marker : '[图片' + number + '未加载]');
@@ -351,18 +363,23 @@ export async function resolveMessageMedia(incoming, oneBotAction, {
           text = text.replace(item.marker, item.marker.slice(0, -1) + '总大小超限]');
           continue;
         }
-        try { if (item.marketUrl) image = await downloadImage(item.marketUrl, { market: true }); } catch {}
-        try { if (!image && item.file) { result = await oneBotAction('get_image', { file: item.file }); image = await imageBytes(result); } } catch {}
+        if (item.marketUrl) image = await downloadImage(item.marketUrl, { market: true });
+        if (!image && item.file) {
+          result = await tryMedia(() => action('get_image', { file: item.file }));
+          image = await imageBytes(result, signal);
+          signal?.throwIfAborted();
+        }
         const urls = new Set([result?.url, result?.file, item.url].map(qqImageUrl).filter(Boolean));
         for (const url of urls) {
           if (image) break;
-          try { image = await downloadImage(url); } catch {}
+          image = await downloadImage(url);
         }
         const framePreview = image && needsFramePreview(image);
         if (image && (framePreview || item.sticker)) {
           const preview = await previewSticker(image.bytes, image.extension, {
-            maxImages: maxImages - images.length, maxTotalImageBytes: maxTotalImageBytes - totalBytes,
+            maxImages: maxImages - images.length, maxTotalImageBytes: maxTotalImageBytes - totalBytes, signal,
           });
+          signal?.throwIfAborted();
           if (preview) {
             const first = attachmentOffset + images.length + 1;
             images.push(...preview.images);
@@ -397,14 +414,9 @@ export async function resolveMessageMedia(incoming, oneBotAction, {
         if (index === lastImage) onImagesReady?.();
       }
     } else if (item.type === 'video') {
-      let result;
-      try {
-        const bytes = await fetchVideo(item.url);
-        result = bytes ? await videoFrames(bytes) : { error: '视频获取失败' };
-        if (bytes && result.images) {
-          try { result.audio = await transcribe(bytes, { kind: 'video' }); } catch {}
-        }
-      } catch { result = { error: '视频获取失败' }; }
+      const bytes = await tryMedia(() => fetchVideo(item.url, signal));
+      const result = (bytes && await tryMedia(() => videoFrames(bytes, { signal }))) || { error: '视频获取失败' };
+      if (result.images) result.audio = await tryMedia(() => transcribe(bytes, { kind: 'video', signal }));
       if (result.images && images.length + result.images.length <= maxImages && totalBytes + result.images.reduce((sum, image) => sum + image.bytes.length, 0) <= maxTotalImageBytes) {
         const first = attachmentOffset + images.length + 1;
         images.push(...result.images);
@@ -413,22 +425,19 @@ export async function resolveMessageMedia(incoming, oneBotAction, {
       } else text = text.replace('[视频]', '[' + (result.error || '视频抽帧超过图片限制') + ']');
     } else if (item.type === 'record') {
       let transcript;
-      try {
-        const result = await oneBotAction('fetch_ptt_text', { message_id: incoming.messageId });
-        if (typeof result?.text === 'string' && result.text.trim()) transcript = result.text.trim().slice(0, 2000);
-      } catch {}
+      const recognizedText = await tryMedia(() => action('fetch_ptt_text', { message_id: incoming.messageId }));
+      if (typeof recognizedText?.text === 'string' && recognizedText.text.trim()) transcript = recognizedText.text.trim().slice(0, 2000);
       if (!transcript && item.file) {
-        try {
-          const result = await oneBotAction('get_record', { file: item.file, out_format: 'wav' });
-          const bytes = await audioBytes(result);
-          if (bytes?.length) {
-            const recognized = await transcribe(bytes);
-            if (typeof recognized?.text === 'string') transcript = recognized.text.trim().slice(0, 2000);
-          }
-        } catch {}
+        const result = await tryMedia(() => action('get_record', { file: item.file, out_format: 'wav' }));
+        const bytes = await audioBytes(result, signal);
+        if (bytes?.length) {
+          const recognized = await tryMedia(() => transcribe(bytes, signal ? { signal } : undefined));
+          if (typeof recognized?.text === 'string') transcript = recognized.text.trim().slice(0, 2000);
+        }
       }
       text = text.replace('[语音]', transcript ? '[语音转写：' + transcript + ']' : '[语音转写不可用]');
     }
   }
+  signal?.throwIfAborted();
   return { text, images, ...(stickers.length && { stickers }) };
 }

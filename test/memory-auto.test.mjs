@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { setImmediate } from 'node:timers/promises';
 
 process.env.SURFCORE_DATA_DIR = await mkdtemp(join(tmpdir(), 'surfcore-memory-auto-'));
 const store = await import('../plugin/src/store.mjs');
@@ -184,4 +185,113 @@ test('bridge schedules quiet time from the latest pending record and uses the re
     assert.equal(Date.parse(observations[1].dueAt), clock + 5 * 60_000);
     assert.equal((await store.extractionSchedule(role, scope)).attempts, 1);
   } finally { await handle.close(); }
+});
+
+test('automatic extraction waits for both a queued group burst and an active waiter retry', { timeout: 5_000 }, async () => {
+  const { createMessageHandler, sampleEvent } = await import('../plugin/src/bridge.mjs');
+  const timers = new Map(), busyDelay = 123;
+  const retryStarted = Promise.withResolvers(), releaseRetry = Promise.withResolvers();
+  const extractionStarted = Promise.withResolvers(), releaseExtraction = Promise.withResolvers();
+  let turns = 0, extractions = 0;
+  const handle = createMessageHandler({ owner: '10002', selfId: '10001', groups: ['10004'], record: false,
+    groupBursts: true, social: { enabled: true }, busyExtractionDelayMs: busyDelay,
+    generate: async () => {
+      if (++turns === 1) return '{"action":"wait","waitMs":5000}';
+      retryStarted.resolve();
+      await releaseRetry.promise;
+      return '{"action":"speak","text":"回复"}';
+    },
+    deliver: async () => {},
+    autoExtract: async () => {
+      extractions++;
+      extractionStarted.resolve();
+      await releaseExtraction.promise;
+      return { triggered: false, reason: 'empty' };
+    },
+    scheduleTimer: (callback, delay) => { timers.set(callback, delay); return callback; },
+    cancelTimer: (callback) => timers.delete(callback),
+  });
+  const fire = (delay) => {
+    const [callback] = [...timers].find(([, ms]) => ms === delay) ?? [];
+    assert.ok(callback, 'expected a timer after ' + delay + ' ms');
+    timers.delete(callback);
+    callback();
+  };
+  try {
+    await handle(sampleEvent('同意群聊', 1));
+    const incoming = sampleEvent('一条待处理群消息', 2);
+    incoming.message.unshift({ type: 'at', data: { qq: '10001' } });
+    const queued = handle({ ...incoming, message_type: 'group', group_id: 10004, user_id: 10003 });
+    await setImmediate();
+    fire(0);
+    await Promise.resolve();
+    assert.equal(turns, 0, 'group burst was still buffered');
+    assert.equal(extractions, 0, 'queued chat should defer extraction');
+
+    await handle.idle();
+    assert.equal((await queued).action, 'wait');
+    fire(5_000);
+    await retryStarted.promise;
+    fire(busyDelay);
+    await Promise.resolve();
+    assert.equal(extractions, 0, 'a timer retry holds a slot without a queued incoming message');
+    releaseRetry.resolve();
+    await handle.idle();
+
+    fire(busyDelay);
+    await extractionStarted.promise;
+    let drained = false;
+    const draining = handle.idle().then(() => { drained = true; });
+    await setImmediate();
+    assert.equal(drained, false);
+    releaseExtraction.resolve();
+    await draining;
+    assert.equal(extractions, 1);
+  } finally {
+    releaseRetry.resolve();
+    releaseExtraction.resolve();
+    await handle.close();
+  }
+});
+
+test('fixed daily and weekly budget at 20 percent defers automatic extraction without blocking manual extraction', async () => {
+  const { memoryExtractionStatus, extractMemoryBatch } = await import('../plugin/src/memory-extraction.mjs');
+  const { recordUsage, requireBudget, setBudget, setQuotaPolicy } = await import('../plugin/src/settings.mjs');
+  const role = 'automatic-low-budget', scope = 'qq-10002', owner = '10002', now = Date.now();
+  const status = async () => (await memoryExtractionStatus(role, scope, { owner, now })).automatic.state;
+  const quotaPolicy = { enabled: true, primaryRemaining: 20, secondaryRemaining: 10 };
+  const shouldNotGenerate = () => assert.fail('automatic extraction called the model with low budget');
+  const assertDeferred = async () => {
+    assert.equal(await status(), 'low-budget');
+    assert.deepEqual(await autoExtractMemory(role, scope, { owner, now, generate: shouldNotGenerate }), {
+      triggered: false, reason: 'low-budget', dueAt: new Date(now + 30 * 60_000).toISOString(),
+    });
+    assert.equal((await store.extractionSchedule(role, scope)).attempts, 0);
+  };
+  try {
+    await store.createCharacter(role, '# Low budget');
+    for (let index = 0; index < 10; index++) await store.addMemory(role, scope, { incoming: '待处理' + index });
+    await setBudget(100);
+    await recordUsage(new Date(now), { totalTokens: 79 });
+    assert.equal(await status(), 'due');
+    await recordUsage(new Date(now), { totalTokens: 1 });
+    await assertDeferred();
+
+    await setQuotaPolicy(quotaPolicy);
+    assert.equal(await status(), 'due', 'percentage mode masks the fixed daily limit');
+    await setBudget(100, 100);
+    await assertDeferred();
+
+    let generated = 0;
+    const manual = await extractMemoryBatch(role, scope, { owner, now, generate: async () => {
+      await requireBudget(new Date(now));
+      generated++;
+      return '{"candidates":[]}';
+    } });
+    assert.equal(manual.processed, 10);
+    assert.equal(generated, 1);
+  } finally {
+    await setBudget(null);
+    await setQuotaPolicy({ ...quotaPolicy, enabled: false });
+  }
 });

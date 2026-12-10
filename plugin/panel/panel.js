@@ -459,6 +459,7 @@ function renderExtraction(data) {
   }[data.bridgeState];
   const progress = modelBusy ? '模型正在压缩' : !data.pending ? '' : ({
     manual: '可手动压缩', 'owner-unavailable': '请先配置主人 QQ', 'usage-unknown': '未知模型用量，自动压缩暂停',
+    'low-budget': '模型额度余量偏低，自动压缩暂缓',
     retry: '上次失败于 ' + (lastFailureAt ? formatTime(lastFailureAt) : '') + ' · 预计 ' + (dueAt ? formatTime(dueAt) : '') + ' 重试',
     waiting: '预计 ' + (dueAt ? formatTime(dueAt) : '') + ' 自动压缩', due: '已达到自动压缩条件',
   })[state];

@@ -6,6 +6,8 @@ import { voiceBinding, validateStyle, validVoiceId, DESIGN_VOICE } from './voice
 const settingsFile = join(dataDirectory, 'panel-settings.jsonl');
 const dayFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Hong_Kong', year: 'numeric', month: '2-digit', day: '2-digit' });
 const DEFAULT_PREFERENCES = { language: 'auto', pack: 'none', providerId: 'none', voiceId: '', style: {}, allowOnline: false, fallback: null };
+let budgetLock = Promise.resolve();
+const activeReservations = new Map();
 
 export const LANGUAGES = Object.freeze({
   auto: '跟随来信',
@@ -41,8 +43,8 @@ function budgetDate(now) {
   return ['year', 'month', 'day'].map((part) => parts.find(({ type }) => type === part).value).join('-');
 }
 
-function usageFile(now) {
-  return join(dataDirectory, 'usage-' + budgetDate(now) + '.jsonl');
+function usageFile(date) {
+  return join(dataDirectory, 'usage-' + date + '.jsonl');
 }
 
 function dateShift(date, days) {
@@ -51,19 +53,25 @@ function dateShift(date, days) {
   return value.toISOString().slice(0, 10);
 }
 
-export async function readBudget(now = new Date()) {
-  const [changes, log] = await Promise.all([records(settingsFile), records(usageFile(now))]);
+async function readBudgetState(now) {
+  const date = budgetDate(now);
+  const day = new Date(date + 'T00:00:00Z');
+  const mondayOffset = (day.getUTCDay() + 6) % 7;
+  const [changes, log, ...earlierLogs] = await Promise.all([
+    records(settingsFile), records(usageFile(date)),
+    ...Array.from({ length: mondayOffset }, (_, index) => records(usageFile(dateShift(date, -index - 1)))),
+  ]);
   const config = changes.findLast((item) => item.type === 'budget') ?? {};
   const limit = config.limit ?? null;
   const weeklyLimit = config.weeklyLimit ?? null;
   const used = log.reduce((total, item) => total + (item.tokens ?? 0), 0);
-  const date = budgetDate(now);
-  const day = new Date(date + 'T00:00:00Z');
-  const mondayOffset = (day.getUTCDay() + 6) % 7;
-  const daysThisWeek = mondayOffset + 1;
-  const weekLogs = (await Promise.all(Array.from({ length: daysThisWeek }, (_, index) => records(join(dataDirectory, 'usage-' + dateShift(date, -index) + '.jsonl'))))).flat();
-  const weeklyUsed = weekLogs.reduce((total, item) => total + (item.tokens ?? 0), 0);
-  return { date, limit, weeklyLimit, used, weeklyUsed, turns: log.length, unreported: log.filter((item) => item.tokens === null).length };
+  const weeklyUsed = earlierLogs.flat().reduce((total, item) => total + (item.tokens ?? 0), used);
+  const budget = { date, limit, weeklyLimit, used, weeklyUsed, turns: log.length, unreported: log.filter((item) => item.tokens === null).length };
+  return { budget, monday: dateShift(date, -mondayOffset), log };
+}
+
+export async function readBudget(now = new Date()) {
+  return (await readBudgetState(now)).budget;
 }
 
 export async function setBudget(limit, weeklyLimit = null) {
@@ -78,18 +86,70 @@ export async function setBudget(limit, weeklyLimit = null) {
   return readBudget();
 }
 
-export async function requireBudget(now) {
-  const [{ limit, weeklyLimit, used, weeklyUsed }, policy] = await Promise.all([readBudget(now), readQuotaPolicy()]);
-  if (!policy.enabled && limit !== null && used >= limit) {
-    throw new Error('SurfCore 今日额度已用完。可在控制台调整每日额度，或等香港时间零点。');
-  }
-  if (weeklyLimit !== null && weeklyUsed >= weeklyLimit) throw new Error('SurfCore 本周额度已用完。可在控制台调整每周额度，或等下周。');
+function withBudgetLock(work) {
+  const next = budgetLock.then(work);
+  budgetLock = next.catch(() => {});
+  return next;
 }
 
-export async function recordUsage(startedAt, total) {
+async function budgetCapacity(now) {
+  const [{ budget, monday, log }, policy] = await Promise.all([readBudgetState(now), readQuotaPolicy()]);
+  const { date, limit, weeklyLimit, used, weeklyUsed } = budget;
+  let reservedToday = 0, reservedWeek = 0;
+  for (const reservation of activeReservations.values()) {
+    if (reservation.date === date) reservedToday += reservation.tokens;
+    if (reservation.date >= monday && reservation.date <= date) reservedWeek += reservation.tokens;
+  }
+  const remainingCaps = [];
+  if (!policy.enabled && limit !== null) {
+    const remaining = limit - (used + reservedToday);
+    if (remaining <= 0) throw new Error('SurfCore 今日额度已用完。可在控制台调整每日额度，或等香港时间零点。');
+    remainingCaps.push(remaining);
+  }
+  if (weeklyLimit !== null) {
+    const remaining = weeklyLimit - (weeklyUsed + reservedWeek);
+    if (remaining <= 0) throw new Error('SurfCore 本周额度已用完。可在控制台调整每周额度，或等下周。');
+    remainingCaps.push(remaining);
+  }
+  return { date, log, remainingCaps };
+}
+
+export function requireBudget(now = new Date()) {
+  return withBudgetLock(async () => { await budgetCapacity(now); });
+}
+
+export function reserveBudget(now = new Date(), { estimatedTokens } = {}) {
+  return withBudgetLock(async () => {
+    const { date, log, remainingCaps } = await budgetCapacity(now);
+    let tokens = 0;
+    if (remainingCaps.length) {
+      let estimate = estimatedTokens;
+      if (!Number.isSafeInteger(estimate) || estimate <= 0) {
+        const reported = log.filter((item) => Number.isSafeInteger(item.tokens) && item.tokens > 0);
+        estimate = reported.length ? Math.ceil(reported.reduce((sum, item) => sum + item.tokens, 0) / reported.length) : 2_000;
+      }
+      tokens = Math.max(1, Math.min(estimate, ...remainingCaps));
+    }
+    const id = Symbol();
+    activeReservations.set(id, { date, tokens });
+    return {
+      tokens,
+      release: () => withBudgetLock(() => { activeReservations.delete(id); }),
+      commit: (startedAt, total) => withBudgetLock(async () => {
+        if (activeReservations.delete(id)) await recordUsageInternal(startedAt, total);
+      }),
+    };
+  });
+}
+
+async function recordUsageInternal(startedAt, total) {
   const value = total?.totalTokens;
   const tokens = Number.isSafeInteger(value) && value >= 0 ? value : null;
-  await append(usageFile(startedAt), { at: startedAt.toISOString(), tokens });
+  await append(usageFile(budgetDate(startedAt)), { at: startedAt.toISOString(), tokens });
+}
+
+export function recordUsage(startedAt, total) {
+  return withBudgetLock(() => recordUsageInternal(startedAt, total));
 }
 
 export async function readCharacterPreferences(id) {

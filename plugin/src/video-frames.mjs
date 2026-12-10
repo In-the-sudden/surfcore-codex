@@ -8,15 +8,16 @@ import { ffmpegBinary } from './local-installation.mjs';
 const run = promisify(execFile);
 const MAX_VIDEO_BYTES = 30 * 1024 * 1024;
 
-export async function videoFrames(bytes, { ffmpeg = ffmpegBinary() } = {}) {
+export async function videoFrames(bytes, { ffmpeg = ffmpegBinary(), signal } = {}) {
   if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_VIDEO_BYTES) return { error: '视频大小超限或无效' };
   const directory = await mkdtemp(join(tmpdir(), 'surfcore-video-'));
   try {
     const input = join(directory, 'input');
-    await writeFile(input, bytes, { mode: 0o600 });
+    await writeFile(input, bytes, { mode: 0o600, signal });
+    const options = { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true, signal };
     let metadata = '';
     try {
-      const result = await run(ffmpeg, ['-hide_banner', '-format_whitelist', 'mov,matroska,avi,flv,mpegts', '-protocol_whitelist', 'file,pipe', '-i', input], { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true });
+      const result = await run(ffmpeg, ['-hide_banner', '-format_whitelist', 'mov,matroska,avi,flv,mpegts', '-protocol_whitelist', 'file,pipe', '-i', input], options);
       metadata = result.stderr;
     } catch (error) {
       if (error.code === 'ENOENT' || error.killed || typeof error.stderr !== 'string') return { error: '视频解码工具不可用' };
@@ -34,8 +35,8 @@ export async function videoFrames(bytes, { ffmpeg = ffmpegBinary() } = {}) {
       const output = join(directory, 'frame-' + index + '.jpg');
       await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-format_whitelist', 'mov,matroska,avi,flv,mpegts', '-protocol_whitelist', 'file,pipe', '-ss', time.toFixed(3), '-i', input,
         '-frames:v', '1', '-vf', 'scale=640:640:force_original_aspect_ratio=decrease', '-y', output],
-      { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true });
-      const frame = await readFile(output);
+      options);
+      const frame = await readFile(output, { signal });
       if (frame.length > 5 * 1024 * 1024 || frame[0] !== 0xff || frame[1] !== 0xd8) return { error: '视频抽帧失败' };
       images.push({ bytes: frame, extension: 'jpg' });
     }

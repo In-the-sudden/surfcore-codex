@@ -294,6 +294,101 @@ test('percentage mode skips daily fixed limit but retains weekly limit and reset
   await settings.setBudget(null);
 });
 
+test('budget reservations use Hong Kong dates, the reported average, and the remaining fixed caps', async () => {
+  const sunday = new Date('2026-12-06T15:59:59Z');
+  const monday = new Date('2026-12-06T16:00:00Z');
+  const tuesday = new Date('2026-12-07T16:00:00Z');
+  const reservations = [];
+  const reserve = async (date, options) => {
+    const reservation = await settings.reserveBudget(date, options);
+    reservations.push(reservation);
+    return reservation;
+  };
+  try {
+    await settings.setBudget(100, 150);
+    assert.equal((await reserve(sunday)).tokens, 100, 'the default estimate is capped to the remaining day');
+    const first = await reserve(monday, { estimatedTokens: 80 });
+    assert.equal(first.tokens, 80, 'Sunday reservations do not count toward Monday');
+    const second = await reserve(monday, { estimatedTokens: 500 });
+    assert.equal(second.tokens, 20);
+    await assert.rejects(settings.requireBudget(monday), /SurfCore 今日额度已用完/);
+    assert.equal((await settings.readBudget(monday)).used, 0, 'reservations are not reported usage');
+
+    assert.equal((await reserve(tuesday)).tokens, 50, 'Monday reservations count toward the same week');
+    await assert.rejects(settings.requireBudget(tuesday), /SurfCore 本周额度已用完/);
+    await second.release();
+    await second.release();
+    await Promise.all([first.commit(monday, { totalTokens: 69 }), first.commit(monday, { totalTokens: 69 })]);
+    await settings.recordUsage(monday, { totalTokens: 72 });
+    await settings.recordUsage(monday, null);
+    await settings.setBudget(100_000);
+    assert.equal((await reserve(monday, { estimatedTokens: 0 })).tokens, 71, 'use the rounded average of reported turns');
+    assert.deepEqual(await settings.readBudget(monday), {
+      date: '2026-12-07', limit: 100_000, weeklyLimit: null, used: 141, weeklyUsed: 141, turns: 3, unreported: 1,
+    });
+  } finally {
+    await Promise.all(reservations.map((reservation) => reservation.release()));
+    await settings.setBudget(null);
+  }
+});
+
+test('concurrent Codex turns reserve before launch and release on failures that never attempt a turn', { timeout: 5_000 }, async (t) => {
+  const { runCodex } = await import('../plugin/src/codex.mjs');
+  const now = new Date('2030-02-13T04:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const started = Promise.withResolvers(), finishTurn = Promise.withResolvers();
+  const input = { role: { id: 'lin', persona: '测试角色' }, message: '测试' };
+  const makeServer = (overrides = {}) => ({
+    initialize: async () => {}, start: async () => 'fixture-thread', close: () => {},
+    turn: async (_thread, _message, onUsage) => { onUsage({ totalTokens: 70 }); return 'fixture reply'; },
+    ...overrides,
+  });
+  await settings.setBudget(100);
+  const first = runCodex({ ...input, launch: () => makeServer({
+    turn: async (_thread, _message, onUsage) => {
+      started.resolve();
+      await finishTurn.promise;
+      onUsage({ totalTokens: 70 });
+      return 'first reply';
+    },
+  }) });
+  first.catch(started.reject);
+  try {
+    await started.promise;
+    let competingLaunches = 0;
+    await assert.rejects(runCodex({ ...input, launch: () => { competingLaunches++; return makeServer(); } }), /SurfCore 今日额度已用完/);
+    assert.equal(competingLaunches, 0);
+
+    const failedInitialize = async () => { throw new Error('fixture handshake failure'); };
+    await assert.rejects(runCodex({ ...input, probe: true, launch: () => makeServer({ initialize: failedInitialize }) }), /fixture handshake failure/);
+    await assert.rejects(settings.requireBudget(now), /SurfCore 今日额度已用完/);
+    assert.equal((await settings.readBudget(now)).turns, 0);
+
+    finishTurn.resolve();
+    assert.equal(await first, 'first reply');
+    assert.equal((await settings.readBudget(now)).used, 70);
+
+    await assert.rejects(runCodex({ ...input, launch: () => { throw new Error('fixture launch failure'); } }), /fixture launch failure/);
+    await settings.requireBudget(now);
+    await assert.rejects(runCodex({ ...input, launch: () => makeServer({ initialize: failedInitialize }) }), /fixture handshake failure/);
+    await settings.requireBudget(now);
+
+    const abort = new AbortController();
+    await assert.rejects(runCodex({ ...input, signal: abort.signal, launch: () => {
+      abort.abort();
+      return makeServer({ initialize: () => assert.fail('aborted before initialization') });
+    } }), { name: 'AbortError' });
+    await settings.requireBudget(now);
+    assert.deepEqual(await settings.readBudget(now), {
+      date: '2030-02-13', limit: 100, weeklyLimit: null, used: 70, weeklyUsed: 70, turns: 1, unreported: 0,
+    });
+  } finally {
+    finishTurn.resolve();
+    await first.catch(() => {});
+    await settings.setBudget(null);
+  }
+});
+
 test('memory APIs page and search records, and preview shared notes only for Codex or configured owner', async () => {
   process.env.SURFCORE_QQ_OWNER = '10002';
   await store.createCharacter('memory-api', '# Memory API');
@@ -414,4 +509,42 @@ test('memory cloud and run-all endpoints authenticate, summarize schedules and e
     assert.equal((await post({ characterId: role, maxBatches: 999 })).status, 400);
     assert.equal((await post({ characterId: 'missing' })).status, 400);
   } finally { await panel.close(); }
+});
+
+test('panel extraction reads a long pending record and preserves a saved summary on an empty result', async () => {
+  const role = 'panel-extraction-regression', scope = 'qq-10008';
+  const owner = process.env.SURFCORE_QQ_OWNER;
+  process.env.SURFCORE_QQ_OWNER = '10001';
+  await store.createCharacter(role, '# Test');
+  await store.addMemory(role, scope, { incoming: 'Friday is busy' });
+  let calls = 0;
+  const panel = await startPanel({ port: 0, memoryGenerate: async ({ message }) => {
+    const { records, previousCandidates } = JSON.parse(message);
+    if (++calls === 1) return JSON.stringify({ candidates: [
+      { sourceIds: [records[0].sourceId], who: '', event: 'Busy Friday', feeling: '', importance: 2 },
+    ] });
+    assert.equal(previousCandidates[0].event, 'Busy Friday');
+    assert.ok(records.some(({ incoming }) => incoming?.length === 700));
+    return '{"candidates":[]}';
+  } });
+  const { origin, hash } = new URL(panel.url);
+  const headers = { 'X-SurfCore-Key': new URLSearchParams(hash.slice(1)).get('access'), 'Content-Type': 'application/json' };
+  const extract = () => fetch(origin + '/api/memory/extraction', { method: 'POST', headers, body: JSON.stringify({ characterId: role, scope }) });
+  try {
+    const first = await extract();
+    assert.equal(first.status, 200, await first.text());
+    const before = await store.extractionStatus(role, scope);
+    assert.equal(before.todayCandidates.length, 1);
+    await store.addMemory(role, scope, { incoming: 'x'.repeat(700) });
+    const second = await extract();
+    assert.equal(second.status, 200, await second.text());
+    const after = await store.extractionStatus(role, scope);
+    assert.equal(after.pending, 0);
+    assert.deepEqual(after.todayCandidates.map(({ id }) => id), before.todayCandidates.map(({ id }) => id));
+    assert.equal(calls, 2);
+  } finally {
+    await panel.close();
+    if (owner === undefined) delete process.env.SURFCORE_QQ_OWNER;
+    else process.env.SURFCORE_QQ_OWNER = owner;
+  }
 });

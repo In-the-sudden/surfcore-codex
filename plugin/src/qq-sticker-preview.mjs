@@ -16,10 +16,10 @@ function pythonCommands() {
   return existsSync(bundled) ? [bundled, ...commands] : commands;
 }
 
-function render(python, bytes, extension, maxImages, maxTotalImageBytes) {
+function render(python, bytes, extension, maxImages, maxTotalImageBytes, signal) {
   return new Promise((resolve) => {
     const child = spawn(python, ['-E', script, extension, String(maxImages), String(maxTotalImageBytes)], {
-      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], signal,
     });
     const chunks = [];
     let size = 0;
@@ -47,14 +47,16 @@ function render(python, bytes, extension, maxImages, maxTotalImageBytes) {
   });
 }
 
-export async function previewSticker(bytes, extension, { maxImages = 4, maxTotalImageBytes = MAX_TOTAL_IMAGE_BYTES } = {}) {
+export async function previewSticker(bytes, extension, { maxImages = 4, maxTotalImageBytes = MAX_TOTAL_IMAGE_BYTES, signal } = {}) {
+  signal?.throwIfAborted();
   if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_IMAGE_BYTES ||
       !['png', 'jpg', 'gif', 'webp'].includes(extension) || !Number.isInteger(maxImages) ||
       !Number.isInteger(maxTotalImageBytes) || maxImages < 1 || maxTotalImageBytes < 1) return null;
   maxImages = Math.min(maxImages, 4);
   maxTotalImageBytes = Math.min(maxTotalImageBytes, MAX_TOTAL_IMAGE_BYTES);
   for (const python of pythonCommands()) {
-    const { unavailable, output } = await render(python, bytes, extension, maxImages, maxTotalImageBytes);
+    const { unavailable, output } = await render(python, bytes, extension, maxImages, maxTotalImageBytes, signal);
+    signal?.throwIfAborted();
     if (unavailable) continue;
     if (!output || !Array.isArray(output.sheets) || !output.sheets.length || output.sheets.length > maxImages ||
         !Number.isSafeInteger(output.frameCount) || !Number.isSafeInteger(output.shownFrames) ||

@@ -20,6 +20,9 @@ export async function runConversationTurn({
   generate, generation, incoming, scope, resolved, readConversation, resolveMedia,
   stickerLibrary, canUseTools, current, onError, preloadQuote = false, conversationToolsEnabled = true,
 }) {
+  const { signal } = generation;
+  const canContinue = async () => !signal?.aborted && await canUseTools() && !signal?.aborted;
+  if (signal?.aborted) return null;
   const roleId = generation.role.id;
   const mediaImages = [...resolved.images];
   const candidates = [...(resolved.stickers ?? [])];
@@ -30,9 +33,10 @@ export async function runConversationTurn({
   let canReadHistory = Boolean(readConversation && conversationToolsEnabled);
   const listStickers = async () => {
     try { return stickerLibrary ? await stickerLibrary.list(roleId, scope) : []; }
-    catch (error) { canManage = false; onError(error); return []; }
+    catch (error) { canManage = false; if (!signal?.aborted) onError(error); return []; }
   };
   let library = await listStickers();
+  if (signal?.aborted) return null;
   let localOptions = library.slice(0, maxStickerChoices);
 
   const modelMessage = () => Object.keys(context).length
@@ -51,19 +55,26 @@ export async function runConversationTurn({
 
   const readQuote = async () => {
     let result;
-    try { result = await readConversation(incoming, 'quoted'); }
+    try { result = await readConversation(incoming, 'quoted', { signal }); }
     catch { result = { text: '暂时无法读取当前会话引用的消息。' }; }
-    if (!await canUseTools()) return false;
+    if (!await canContinue()) return false;
     canReadQuote = false;
     used.add('quoted');
     context.quotedMessage = result.text;
     if (result.quotedMedia) {
-      const media = await resolveMedia(result.quotedMedia, {
-        attachmentOffset: mediaImages.length, stickerOffset: candidates.length,
-        maxImages: Math.max(0, maxImages - mediaImages.length),
-        maxTotalImageBytes: Math.max(0, maxImageBytes - mediaImages.reduce((sum, image) => sum + image.bytes.length, 0)),
-      });
-      if (!await canUseTools()) return false;
+      let media;
+      try {
+        media = await resolveMedia(result.quotedMedia, {
+          attachmentOffset: mediaImages.length, stickerOffset: candidates.length,
+          maxImages: Math.max(0, maxImages - mediaImages.length),
+          maxTotalImageBytes: Math.max(0, maxImageBytes - mediaImages.reduce((sum, image) => sum + image.bytes.length, 0)),
+          signal,
+        });
+      } catch (error) {
+        if (signal?.aborted) return false;
+        throw error;
+      }
+      if (!await canContinue()) return false;
       mediaImages.push(...media.images);
       candidates.push(...(media.stickers ?? []));
       context.quotedMessage = media.text;
@@ -72,14 +83,14 @@ export async function runConversationTurn({
   };
 
   if (preloadQuote && canReadQuote) {
-    if (!await canUseTools()) return null;
+    if (!await canContinue()) return null;
     if (!await readQuote()) return null;
   }
 
   for (let turn = 0; turn < 5; turn++) {
-    if (!await canUseTools()) return null;
+    if (!await canContinue()) return null;
     const generated = await next();
-    if (!await canUseTools()) return null;
+    if (!await canContinue()) return null;
     const plan = modelPlan(generated);
     if (plan?.action === 'lookup') {
       const source = plan.source;
@@ -93,8 +104,8 @@ export async function runConversationTurn({
       } else if (source === 'quoted' && canReadQuote) {
         if (!await readQuote()) return null;
       } else if (source === 'history' && canReadHistory) {
-        const result = await readConversation(incoming, source);
-        if (!await canUseTools()) return null;
+        const result = await readConversation(incoming, source, { signal });
+        if (!await canContinue()) return null;
         canReadHistory = false;
         context.conversationHistory = result.text;
       } else return finish(generated);
@@ -119,8 +130,9 @@ export async function runConversationTurn({
       } catch {
         context.stickerOperation = '本地表情库操作失败。';
       }
-      if (!await canUseTools()) return null;
+      if (!await canContinue()) return null;
       library = await listStickers();
+      if (signal?.aborted) return null;
       localOptions = library.slice(0, maxStickerChoices);
       continue;
     }

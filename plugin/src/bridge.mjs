@@ -74,9 +74,15 @@ function speakPlanText(value) {
   return plan?.action === 'speak' && typeof plan.text === 'string' ? plan.text.trim().slice(0, 1_000) : '';
 }
 
-async function prepareRequestedVoice(prepare, roleId, reply, canDeliver, onError) {
+function combineSignals(...signals) {
+  const present = signals.filter((signal) => signal != null);
+  return present.length > 1 ? AbortSignal.any(present) : present[0];
+}
+
+async function prepareRequestedVoice(prepare, roleId, reply, canDeliver, onError, signal) {
   const deadline = performance.now() + requestedSpeechTimeoutMs;
   const controller = new AbortController();
+  const attemptSignal = combineSignals(signal, controller.signal);
   let timer;
   const timeout = new Promise((resolve) => {
     timer = setTimeout(() => {
@@ -88,10 +94,10 @@ async function prepareRequestedVoice(prepare, roleId, reply, canDeliver, onError
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt && !await canDeliver()) break;
       const remaining = Math.ceil(deadline - performance.now());
-      if (remaining < 100 || controller.signal.aborted) break;
+      if (remaining < 100 || attemptSignal.aborted) break;
       try {
         const audio = await Promise.race([
-          prepare(roleId, reply, remaining, { signal: controller.signal, explicit: true }),
+          prepare(roleId, reply, remaining, { signal: attemptSignal, explicit: true }),
           timeout,
         ]);
         if (Buffer.isBuffer(audio) && audio.length && performance.now() < deadline) return audio;
@@ -182,7 +188,12 @@ function parseMessage(event, { owner, selfId, admins, groups, socialMode = false
     ...(Number.isSafeInteger(quoteId) && quoteId !== 0 && { quotedMessageId: quoteId }), atBot };
 }
 
-export function createMessageHandler({ owner, selfId, admins = [], groups = [], generate, deliver, prepareReplyVoice = null, chooseReplyFormat = null, resolveReplySong = null, audioCache = null, loadReplyFaces = null, sendReplyFace = null, readConversation = null, preloadQuote = false, conversationToolsEnabled = true, stickerLibrary = null, sendLocalSticker = null, groupBursts = false, imageDelayCompensation = true, imageReplyDelayMs = 3_000, resolveMedia = async (item) => ({ text: item.text.replace(/\[图片(\d+)\]/g, '[图片$1获取失败]').replaceAll('[语音]', '[语音转写不可用]').replaceAll('[视频]', '[视频未加载]'), images: [] }), autoExtract = null, simulated = false, persistUnread = false, record = true, social = { enabled: false }, askGroupConsent = false, shouldContinue = () => true, generationToken = () => 0, unreadStateFile = null, stateLock = withRoleStorageLock, scheduleTimer = setTimeout, cancelTimer = clearTimeout, waitMinMs = 5_000, onError = () => {}, onExtraction = () => {}, onGroupAuthorization = () => {} }) {
+export function createMessageHandler({ owner, selfId, admins = [], groups = [], generate, deliver, prepareReplyVoice = null, chooseReplyFormat = null, resolveReplySong = null, audioCache = null, loadReplyFaces = null, sendReplyFace = null, readConversation = null, preloadQuote = false, conversationToolsEnabled = true, stickerLibrary = null, sendLocalSticker = null, groupBursts = false, imageDelayCompensation = true, imageReplyDelayMs = 3_000, resolveMedia = async (item) => ({ text: item.text.replace(/\[图片(\d+)\]/g, '[图片$1获取失败]').replaceAll('[语音]', '[语音转写不可用]').replaceAll('[视频]', '[视频未加载]'), images: [] }), autoExtract = null, simulated = false, persistUnread = false, record = true, social = { enabled: false }, askGroupConsent = false, shouldContinue = () => true, generationToken = () => 0, unreadStateFile = null, stateLock = withRoleStorageLock, scheduleTimer = setTimeout, cancelTimer = clearTimeout, waitMinMs = 5_000,
+  maxConcurrent = 3, maxQueue = 8, busyExtractionDelayMs = 15_000,
+  onError: reportError = () => {}, onExtraction = () => {}, onGroupAuthorization = () => {} }) {
+  const closeController = new AbortController();
+  const closeSignal = closeController.signal;
+  const onError = (error) => { if (!closeSignal.aborted) reportError(error); };
   const withAudioCache = (work) => audioCache ? audioCache.run(work) : work();
   const seen = new Set();
   const unreadPool = new UnreadPool({ stateFile: !simulated && persistUnread && social.enabled && unreadStateFile ? unreadStateFile : null, lock: stateLock });
@@ -191,13 +202,23 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
   let authorizationGeneration = 0;
   let consentPrompted = false;
   let queued = 0;
+  let activeTurns = 0;
   let closed = false;
-  let tail = Promise.resolve();
+  const scopeTails = new Map();
+  const slotWaiters = new Set();
+  let availableSlots = maxConcurrent;
+  closeSignal.addEventListener('abort', () => {
+    for (const resolve of slotWaiters) resolve(false);
+    slotWaiters.clear();
+  }, { once: true });
   let songJob = null;
   const extractionTimers = new Map();
   const extractionJobs = new Set();
   const bursts = groupBursts ? createGroupBurstCollector({
-    process: (records, context) => enqueue(() => processIncoming(records.at(-1), { ...context, records })),
+    process: (records, context) => {
+      const incoming = records.at(-1);
+      return enqueue(scopeFor(incoming), () => processIncoming(incoming, { ...context, records }));
+    },
   }) : null;
   function scopeFor(incoming) {
     return (simulated ? 'demo-' : 'qq-') + (incoming.kind === 'group' ? 'group-' : '') + incoming.contact;
@@ -235,13 +256,14 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
     } catch (error) { onError(error); }
   }
   async function songOperationReply({ incoming, role, message, request, status, stage, detail, signal }) {
+    signal = combineSignals(closeSignal, signal);
+    if (signal.aborted) return null;
     const fallback = status === 'preparing' ? '我先准备这首歌。'
       : status === 'busy' ? '这首还在准备，稍等一会儿。' : '这段暂时没唱成。';
     if (incoming.kind === 'private' && incoming.senderId === owner) {
       return typeof detail === 'string' && detail.trim() ? detail.trim().slice(0, 4_000) : fallback;
     }
-    const timeout = AbortSignal.timeout(12_000);
-    const workSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const workSignal = combineSignals(signal, AbortSignal.timeout(12_000));
     let abort;
     try {
       workSignal.throwIfAborted();
@@ -259,17 +281,15 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
       }
       return cleanText(generated, 4_000, '歌曲状态回复').slice(0, 1_000);
     } catch (error) {
-      if (signal?.aborted) return null;
+      if (signal.aborted) return null;
       onError(new Error('歌曲状态回复生成失败：' + error.message, { cause: error }));
       return fallback;
     } finally {
       if (abort) workSignal.removeEventListener('abort', abort);
     }
   }
-  function startSongJob(learn, { incoming, role, message, request, canDeliver, current }) {
-    const controller = new AbortController();
-    const job = { controller, kind: incoming.kind };
-    songJob = job;
+  function startSongJob(job, learn, { incoming, role, message, request, canDeliver, current }) {
+    const { controller } = job;
     const watch = setInterval(() => {
       if (!current()) controller.abort();
     }, 400);
@@ -289,7 +309,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
         failure = error;
       }
       if (controller.signal.aborted || !current()) return;
-      await enqueue(async () => {
+      await enqueue(scopeFor(incoming), async () => {
         if (!await canDeliver() || controller.signal.aborted) return;
         const audio = Buffer.isBuffer(song?.audio) ? song.audio : null;
         let text = song?.text || '暂时没有可唱的片段。';
@@ -313,13 +333,45 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
       if (songJob === job) songJob = null;
     });
   }
-  function enqueue(work) {
-    const job = tail.then(work);
-    tail = job.catch((error) => { onError(error); });
+  async function acquireSlot() {
+    if (closeSignal.aborted) return false;
+    if (availableSlots > 0) {
+      availableSlots -= 1;
+      return true;
+    }
+    return new Promise((resolve) => slotWaiters.add(resolve));
+  }
+  function releaseSlot() {
+    const next = slotWaiters.values().next().value;
+    if (next) {
+      slotWaiters.delete(next);
+      next(true);
+    } else availableSlots += 1;
+  }
+  function enqueue(scope, work) {
+    const previous = scopeTails.get(scope) ?? Promise.resolve();
+    const job = previous.then(async () => {
+      if (!await acquireSlot()) return null;
+      activeTurns += 1;
+      try {
+        if (closeSignal.aborted) return null;
+        return await work();
+      } finally {
+        activeTurns -= 1;
+        releaseSlot();
+      }
+    }).catch((error) => {
+      if (closeSignal.aborted || (closed && error?.name === 'AbortError')) return null;
+      throw error;
+    });
+    const tail = job.catch(onError).finally(() => {
+      if (scopeTails.get(scope) === tail) scopeTails.delete(scope);
+    });
+    scopeTails.set(scope, tail);
     return job;
   }
   function scheduleAutomaticExtraction(characterId, scope, authGeneration, groupSession) {
-    if (!autoExtract || simulated) return;
+    if (!autoExtract || simulated || closed) return;
     const timerKey = characterId + ':' + scope;
     const previous = extractionTimers.get(timerKey);
     if (previous && previous.timer !== null) cancelTimer(previous.timer);
@@ -337,8 +389,12 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
       if (extractionTimers.get(timerKey) !== entry) return;
       if (!authorized()) { extractionTimers.delete(timerKey); return; }
       if (!shouldContinue()) { arm(30_000); return; }
+      if (queued > 0 || activeTurns > 0) { arm(busyExtractionDelayMs); return; }
       entry.timer = null;
-      const job = Promise.resolve().then(() => autoExtract(characterId, scope, { owner, generate, canCommit: authorized })).then((result) => {
+      const job = Promise.resolve().then(() => autoExtract(characterId, scope, {
+        owner, canCommit: authorized,
+        generate: (input) => generate({ ...input, signal: combineSignals(closeSignal, input.signal) }),
+      })).then((result) => {
         if (result?.error) onError(new Error('自动提炼未完成：' + result.error));
         else if (result?.processed > 0) onExtraction(scope, result);
         if (extractionTimers.get(timerKey) !== entry) return;
@@ -374,8 +430,8 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
     waiter.timer = scheduleTimer(() => {
       if (waiters.get(scope) !== waiter) return;
       waiter.timer = null;
-      enqueue(async () => {
-        if (!isCurrent(waiter.token, waiter.authGeneration, true)) {
+      enqueue(scope, async () => {
+        if (waiters.get(scope) !== waiter || !isCurrent(waiter.token, waiter.authGeneration, true)) {
           return null;
         }
         const unread = unreadPool.unread(scope, { limit: 100 });
@@ -457,18 +513,20 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
     // A role change or a bridge authorization change cancels work before a lookup, write, or send.
     const canUseTools = async () => toolsCurrent() && (await activeCharacter()).id === role.id && toolsCurrent();
     const modelTurn = async (generation, resolved, library) => {
+      generation = { ...generation, signal: combineSignals(closeSignal, generation.signal) };
+      const { signal } = generation;
+      if (signal.aborted) return null;
       if (mayUseTools() && (readConversation || library)) return runConversationTurn({
         generate, generation, incoming, scope: stickerScope, resolved, readConversation, resolveMedia,
-        stickerLibrary: library, preloadQuote, conversationToolsEnabled,
-        canUseTools: async () => !generation.signal?.aborted && await canUseTools() && !generation.signal?.aborted,
-        current: toolsCurrent, onError,
+        stickerLibrary: library, preloadQuote, conversationToolsEnabled, canUseTools,
+        current: () => !signal.aborted && toolsCurrent(), onError,
       });
       if (preloadQuote && readConversation && incoming.quotedMessageId) {
-        if (!await canDeliver() || generation.signal?.aborted) return null;
+        if (!await canDeliver() || signal.aborted) return null;
         let result;
-        try { result = await readConversation(incoming, 'quoted'); }
+        try { result = await readConversation(incoming, 'quoted', { signal }); }
         catch { result = { text: '暂时无法读取当前会话引用的消息。' }; }
-        if (!await canDeliver() || generation.signal?.aborted) return null;
+        if (!await canDeliver() || signal.aborted) return null;
         let quotedMessage = result.text;
         const mediaImages = [...generation.mediaImages];
         if (result.quotedMedia) {
@@ -476,14 +534,17 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
             attachmentOffset: mediaImages.length, stickerOffset: (resolved.stickers ?? []).length,
             maxImages: Math.max(0, 4 - mediaImages.length),
             maxTotalImageBytes: Math.max(0, 8 * 1024 * 1024 - mediaImages.reduce((sum, image) => sum + image.bytes.length, 0)),
+            signal,
           });
-          if (!await canDeliver() || generation.signal?.aborted) return null;
+          if (!await canDeliver() || signal.aborted) return null;
           quotedMessage = media.text;
           mediaImages.push(...media.images);
         }
         generation = { ...generation, message: JSON.stringify({ currentMessage: generation.message, quotedMessage }), mediaImages };
       }
-      return { generated: await generate(generation), localOptions: [], modelMessage: generation.message, mediaImages: generation.mediaImages };
+      const generated = await generate(generation);
+      if (signal.aborted) return null;
+      return { generated, localOptions: [], modelMessage: generation.message, mediaImages: generation.mediaImages };
     };
 
     let initialReply = '';
@@ -497,7 +558,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
         imagesReady = true;
         imagesDone.resolve();
       };
-      pendingMedia = Promise.resolve(resolveMedia(incoming, { onImagesReady: markImagesReady }));
+      pendingMedia = Promise.resolve(resolveMedia(incoming, { onImagesReady: markImagesReady, signal: closeSignal }));
       pendingMedia.then(markImagesReady, markImagesReady);
       let timer;
       const slow = await Promise.race([
@@ -518,7 +579,11 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
             return null;
           });
           const candidate = await Promise.race([provisional, imagesDone.promise.then(() => null)])
-            .finally(() => controller.abort());
+            .finally(async () => {
+              controller.abort();
+              // Release or settle the provisional turn's budget before starting the grounded turn.
+              await provisional;
+            });
           const textReply = parseReplyPlan(candidate?.generated)?.voiceRequested === true
             ? '' : speakPlanText(candidate?.generated);
           if (textReply && await canDeliver() && !imagesReady) {
@@ -530,7 +595,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
         }
       }
     }
-    const resolved = await (pendingMedia ?? resolveMedia(incoming));
+    const resolved = await (pendingMedia ?? resolveMedia(incoming, { signal: closeSignal }));
     if (!current()) return null;
     if (role && !await canDeliver()) return null;
     role ??= await getRole();
@@ -576,7 +641,6 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
       if (!await canDeliver()) return null;
       let audio = null;
       let performance = null;
-      let learnSong = null;
       let faceSent = false;
       const localChoice = !requestedVoice && sendLocalSticker && plan?.action === 'speak' &&
         Number.isInteger(plan.localSticker) && localOptions[plan.localSticker - 1];
@@ -604,8 +668,10 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
       }
       if (songRequest) {
         let operation;
+        let pendingSong, learnSong;
         try {
-          const song = await resolveReplySong(songRequest, { roleId: role.id });
+          const song = await resolveReplySong(songRequest, { roleId: role.id, signal: closeSignal });
+          if (closeSignal.aborted) return null;
           if (typeof song?.text === 'string' && song.text.trim()) reply = cleanText(song.text, 4_000, '点歌回复').slice(0, 1_000);
           if (Buffer.isBuffer(song?.audio)) {
             audio = song.audio;
@@ -614,6 +680,9 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
           if (typeof song?.learn === 'function') {
             if (songJob) operation = { status: 'busy', detail: '我正在学另一首歌，等这段唱完再点吧。' };
             else {
+              // Claim the shared job before awaiting the preparation acknowledgement.
+              pendingSong = { controller: new AbortController(), kind: incoming.kind };
+              songJob = pendingSong;
               learnSong = song.learn;
               operation = { status: 'preparing', detail: song.text };
             }
@@ -622,19 +691,31 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
             operation = { status: 'failed', detail: song?.text || '暂时没有可唱的片段。' };
           }
         } catch (error) {
+          if (closeSignal.aborted) return null;
           onError(error);
           operation = { status: 'failed', detail: songErrorText(error) };
         }
-        if (operation) {
+        try {
+          if (operation) {
+            if (!await canDeliver()) return null;
+            reply = await songOperationReply({ incoming, role, message: modelText, request: songRequest,
+              stage: 'resolve', ...operation });
+          }
           if (!await canDeliver()) return null;
-          reply = await songOperationReply({ incoming, role, message: modelText, request: songRequest,
-            stage: 'resolve', ...operation });
+          if (reply && audio) {
+            const receipt = await deliver(incoming.contact, reply, incoming.kind, audio);
+            await rememberSong(performance, incoming, role, canDeliver, receipt);
+          } else if (reply) await deliver(incoming.contact, reply, incoming.kind);
+          if (pendingSong && await canDeliver() && !pendingSong.controller.signal.aborted) {
+            startSongJob(pendingSong, learnSong, { incoming, role, message: modelText, request: songRequest, canDeliver, current });
+          }
+        } finally {
+          if (pendingSong && !pendingSong.promise && songJob === pendingSong) songJob = null;
         }
-        if (!await canDeliver()) return null;
       } else if (requestedVoice) {
         const draft = reply;
         reply = draft.slice(0, 300).replace(/[\uD800-\uDBFF]$/u, '').trimEnd();
-        audio = await prepareRequestedVoice(prepareReplyVoice, role.id, reply, canDeliver, onError);
+        audio = await prepareRequestedVoice(prepareReplyVoice, role.id, reply, canDeliver, onError, closeSignal);
         if (!await canDeliver()) return null;
         if (!audio) {
           let replacement;
@@ -643,32 +724,28 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
               message: conversation.modelMessage ?? message,
               mediaImages: conversation.mediaImages ?? resolved.images,
               voiceFailureMode: true, ownerPrivate: isFriendConversation(incoming) && incoming.contact === owner,
+              signal: closeSignal,
             }));
           } catch (error) { onError(error); }
           if (!await canDeliver()) return null;
           reply = replacement && replacement !== draft && replacement !== reply ? replacement : '';
         }
       } else if (!faceSent && !face && prepareReplyVoice && chooseReplyFormat && [...reply].length <= speechCharacterLimit) {
-        audio = await prepareReplyVoice(role.id, reply, speechTimeoutMs);
+        audio = await prepareReplyVoice(role.id, reply, speechTimeoutMs, { signal: closeSignal });
         if (!await canDeliver()) return null;
         if (audio) {
           let format;
-          try { format = await chooseReplyFormat({ role, message, reply, kind: incoming.kind }); } catch {}
+          try { format = await chooseReplyFormat({ role, message, reply, kind: incoming.kind, signal: closeSignal }); } catch {}
           if (format !== 'voice') audio = null;
           if (!await canDeliver()) return null;
         }
       }
-      if (reply && !faceSent) {
-        if (audio) {
-          const receipt = await deliver(incoming.contact, reply, incoming.kind, audio);
-          if (songRequest) await rememberSong(performance, incoming, role, canDeliver, receipt);
-        } else await deliver(incoming.contact, reply, incoming.kind);
-      }
-      if (learnSong && await canDeliver()) {
-        startSongJob(learnSong, { incoming, role, message: modelText, request: songRequest, canDeliver,
-          current: () => isCurrent(token, authGeneration, autonomous) });
+      if (!songRequest && reply && !faceSent) {
+        if (audio) await deliver(incoming.contact, reply, incoming.kind, audio);
+        else await deliver(incoming.contact, reply, incoming.kind);
       }
     }
+    if (!current()) return null;
     if (reply && record) {
       const messages = (unread.length ? unread : [incoming]).map((item) =>
         !burstIds && item.messageId === incoming.messageId ? { ...item, text: resolved.text } : item);
@@ -698,6 +775,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
   const handle = async (event) => {
     const receivedToken = generationToken();
     await unreadPool.ready();
+    if (closed) return null;
 
     const incoming = parseMessage(event, { owner, selfId, admins, groups, allowBareMention: groupBursts,
       socialMode: social.enabled && groupAuthorized && event?.message_type === 'group' });
@@ -705,7 +783,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
     const eventKey = incoming.kind + ':' + incoming.contact + ':' + incoming.messageId;
     if (seen.has(eventKey)) return null;
     const consentAction = isFriendConversation(incoming) && incoming.senderId === owner ? groupConsentAction(incoming.text) : null;
-    const queueFull = queued >= 8;
+    const queueFull = queued >= maxQueue;
     if (queueFull && consentAction !== 'revoke') return null;
     seen.add(eventKey);
     if (seen.size > 200) seen.delete(seen.values().next().value);
@@ -732,7 +810,7 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
         segment.type === 'text' || segment.type === 'reply' || (segment.type === 'at' && String(segment.data?.qq) === selfId));
       return bursts.add(incoming, { mergeable, context: { token, authGeneration } }).finally(() => { queued -= 1; });
     }
-    return enqueue(async () => {
+    return enqueue(scopeFor(incoming), async () => {
       if (!isCurrent(token, authGeneration, social.enabled && incoming.kind === 'group')) return null;
       if (consentAction) {
         const effective = consentAction === 'grant' && social.enabled && groups.length > 0;
@@ -742,9 +820,10 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
             ? '收到。本次桥接登录期间，我只会在已配置的白名单群中按设置参与；退出或重启后授权失效。'
             : '收到本次登录的群聊授权；目前没有启用群聊自主参与或配置白名单群，因此不会处理群成员消息。';
         await deliver(owner, reply, 'private');
-        if (consentAction === 'grant') {
+        if (consentAction === 'grant' && isCurrent(token, authGeneration, true)) {
           if (effective && autoExtract && !simulated) {
             const role = await activeCharacter();
+            if (!isCurrent(token, authGeneration, true)) return null;
             for (const group of groups) scheduleAutomaticExtraction(role.id, 'qq-group-' + group, authGeneration, true);
           }
           for (const group of groups) {
@@ -776,16 +855,27 @@ export function createMessageHandler({ owner, selfId, admins = [], groups = [], 
       return processIncoming(incoming, { token, authGeneration });
     }).finally(() => { queued -= 1; });
   };
+  async function drain() {
+    while (scopeTails.size || extractionJobs.size || songJob?.promise) {
+      await Promise.allSettled([...scopeTails.values(), ...extractionJobs, songJob?.promise]);
+    }
+    await unreadPool.flush();
+  }
   handle.close = () => {
+    closeController.abort(new DOMException('桥接已关闭。', 'AbortError'));
     closed = true;
     songJob?.controller.abort();
     bursts?.cancel();
     for (const { timer } of extractionTimers.values()) if (timer !== null) cancelTimer(timer);
     extractionTimers.clear();
     cancelGroupWaiters({ persist: false });
-    return tail.then(() => Promise.allSettled([...extractionJobs, songJob?.promise])).then(() => unreadPool.flush());
+    return unreadPool.ready().then(drain);
   };
-  handle.idle = async () => { bursts?.flush(); await tail; await unreadPool.flush(); };
+  handle.idle = async () => {
+    await unreadPool.ready();
+    bursts?.flush();
+    await drain();
+  };
   handle.resumeExtractions = async () => {
     if (!autoExtract || simulated) return;
     const role = await activeCharacter();
@@ -805,7 +895,7 @@ export function sampleEvent(text, messageId = Date.now()) {
     message_id: messageId, message: [{ type: 'text', data: { text } }] };
 }
 
-export async function startOneBot({ owner, selfId, admins = [], groups = [], wsUrl, httpUrl, wsToken, httpToken, generate, send, social, autonomousMedia = false, imageDelayCompensation = true, loadReplyFaces = null, signal, shouldContinue = () => true, generationToken = () => 0, onEvent = () => {} }) {
+export async function startOneBot({ owner, selfId, admins = [], groups = [], wsUrl, httpUrl, wsToken, httpToken, generate, send, social, autonomousMedia = false, imageDelayCompensation = true, loadReplyFaces = null, signal: stopSignal, shouldContinue = () => true, generationToken = () => 0, onEvent = () => {}, onReady }) {
   for (const id of [owner, selfId]) {
     if (!/^[1-9][0-9]{3,14}$/.test(id)) throw new Error('请设置 SURFCORE_QQ_OWNER 和 SURFCORE_QQ_BOT。');
   }
@@ -824,12 +914,14 @@ export async function startOneBot({ owner, selfId, admins = [], groups = [], wsU
     }
   }
   const auth = (token) => token ? { Authorization: 'Bearer ' + token } : {};
+  const sessionController = new AbortController();
+  const signal = combineSignals(stopSignal, sessionController.signal);
   async function oneBotAction(action, body, {
-    timeout = action === 'fetch_ptt_text' ? 25_000 : 10_000, requireOk = false,
+    timeout = action === 'fetch_ptt_text' ? 25_000 : 10_000, requireOk = false, signal: actionSignal,
   } = {}) {
     const response = await fetch(new URL('/' + action, http), {
       method: 'POST', redirect: 'error', headers: { ...auth(httpToken), 'Content-Type': 'application/json' },
-      body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
+      body: JSON.stringify(body), signal: combineSignals(signal, actionSignal, AbortSignal.timeout(timeout)),
     });
     if (!response.ok) throw new Error('OneBot ' + action + ' 失败（HTTP ' + response.status + '）。');
     const result = await readOneBotJson(response, action);
@@ -842,7 +934,7 @@ export async function startOneBot({ owner, selfId, admins = [], groups = [], wsU
     throw new Error('OneBot HTTP 登录账号和配置的机器人 QQ 不一致，请核对账号与端口。');
   }
 
-  if (signal?.aborted) return;
+  if (signal.aborted) return;
   const enablePreloadQuote = true;
   const handle = createMessageHandler({ owner, selfId, admins, groups, generate, autoExtract: send ? autoExtractMemory : null, social, record: send, persistUnread: send,
     preloadQuote: enablePreloadQuote, conversationToolsEnabled: Boolean(send && autonomousMedia),
@@ -861,9 +953,10 @@ export async function startOneBot({ owner, selfId, admins = [], groups = [], wsU
       onEvent({ type: 'sent', kind, contact, format: 'face' });
     } : null,
     resolveMedia: (incoming, options) => resolveMessageMedia(incoming, oneBotAction, options),
-    readConversation: enablePreloadQuote || (send && autonomousMedia) ? (incoming, source) =>
+    readConversation: enablePreloadQuote || (send && autonomousMedia) ? (incoming, source, { signal: turnSignal } = {}) =>
       source === 'quoted' || (send && autonomousMedia)
-        ? createConversationReader({ ...incoming, selfId }, oneBotAction)(source)
+        ? createConversationReader({ ...incoming, selfId }, (action, body, options) =>
+          oneBotAction(action, body, { ...options, signal: turnSignal }))(source)
         : { text: '聊天记录读取未启用。' } : null,
     stickerLibrary: send && autonomousMedia ? localStickers : null,
     sendLocalSticker: send && autonomousMedia ? async (contact, kind, asset) => {
@@ -881,32 +974,35 @@ export async function startOneBot({ owner, selfId, admins = [], groups = [], wsU
       }
       onEvent({ type: 'sent', kind, contact, format: 'local-sticker' });
     } : null,
-    chooseReplyFormat: send && autonomousMedia ? async ({ role, message, reply, kind }) => {
-      const timeout = AbortSignal.timeout(12_000);
+    chooseReplyFormat: send && autonomousMedia ? async ({ role, message, reply, kind, signal: attemptSignal }) => {
       const result = await generate({
         role, message: JSON.stringify({ kind, incoming: message.slice(-2_000), reply }), deliveryMode: true,
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        signal: combineSignals(signal, attemptSignal, AbortSignal.timeout(12_000)),
       });
       return parseReplyPlan(result)?.format;
     } : null,
-    resolveReplySong: send && autonomousMedia ? async (request, { roleId }) => {
+    resolveReplySong: send && autonomousMedia ? async (request, { roleId, signal: attemptSignal }) => {
       const { prepareSongReply } = await import('./qq-song-autolearn.mjs');
       const acquireQQMusic = roleId === 'zhiwei'
         ? async (...args) => (await import('./qq-music-source.mjs')).acquireQQMusic(...args)
         : undefined;
-      return prepareSongReply(request, { signal, roleId, acquireQQMusic });
+      const workSignal = combineSignals(signal, attemptSignal);
+      workSignal.throwIfAborted();
+      return prepareSongReply(request, { signal: workSignal, roleId, acquireQQMusic });
     } : null,
     prepareReplyVoice: send ? async (roleId, text, timeoutMs, { signal: attemptSignal, explicit } = {}) => {
       const type = explicit ? 'voiceSynthesisIncomplete' : 'voiceFallback';
-      const workSignal = signal && attemptSignal ? AbortSignal.any([signal, attemptSignal]) : attemptSignal ?? signal;
+      const workSignal = combineSignals(signal, attemptSignal);
       try {
         const preferences = await readCharacterPreferences(roleId);
+        workSignal.throwIfAborted();
         if (preferences.providerId === 'none') throw new Error('当前角色尚未绑定音色。');
         const result = await synthesize({ ...preferences, text, allowOnline: false, signal: workSignal, timeoutMs });
+        if (signal.aborted || attemptSignal?.reason?.name === 'AbortError') return null;
         if (result.status === 'audio') return result.audio;
         onEvent({ type, reason: attemptSignal?.reason?.name === 'TimeoutError' ? '合成超时。' : result.reason });
       } catch (error) {
-        onEvent({ type, reason: error.message });
+        if (!signal.aborted && attemptSignal?.reason?.name !== 'AbortError') onEvent({ type, reason: error.message });
       }
       return null;
     } : null,
@@ -929,48 +1025,81 @@ export async function startOneBot({ owner, selfId, admins = [], groups = [], wsU
       try {
         result = await oneBotAction(isGroup ? 'send_group_msg' : 'send_private_msg', {
           [isGroup ? 'group_id' : 'user_id']: Number(contact), message: [segment],
-        }, audio ? { timeout: 60_000, requireOk: true } : undefined);
+        }, audio ? { timeout: 60_000, requireOk: true } : { requireOk: true });
       } catch (error) {
         if (!audio) throw error;
         throw new Error('QQ 语音发送结果未确认，请先在 QQ 中查看。', { cause: error });
       }
-      if (!audio) {
-        onEvent({ type: 'sent', kind, contact });
-        return;
-      }
+      signal.throwIfAborted();
       const messageId = Number(result?.message_id);
-      if (!Number.isSafeInteger(messageId) || messageId === 0) throw new Error('QQ 语音发送回执缺少消息 ID，发送结果未确认。');
-      onEvent({ type: 'sent', kind, contact, format: 'record' });
+      const hasReceipt = Number.isSafeInteger(messageId) && messageId !== 0;
+      if (audio && !hasReceipt) throw new Error('QQ 语音发送回执缺少消息 ID，发送结果未确认。');
+      const receipt = hasReceipt ? { messageId } : {};
+      if (audio) onEvent({ type: 'sent', kind, contact, format: 'record' });
+      else onEvent({ type: 'sent', kind, contact, format: 'text', deliveryStatus: 'accepted', ...receipt });
+
       let verified = false;
-      try {
-        const message = await oneBotAction('get_msg', { message_id: messageId }, { timeout: 5_000, requireOk: true });
-        const target = isGroup ? message?.group_id : message?.target_id;
-        verified = String(message?.message_id) === String(messageId) && message?.message_type === kind &&
-          String(target) === contact && String(message?.user_id) === selfId &&
-          Array.isArray(message.message) && message.message.some((segment) => segment?.type === 'record');
-      } catch {}
-      onEvent({ type: verified ? 'voiceVerified' : 'voiceUnverified', kind, contact });
-      return { verified, messageId };
+      if (hasReceipt && !signal.aborted) {
+        try {
+          const message = await oneBotAction('get_msg', { message_id: messageId }, { timeout: 5_000, requireOk: true });
+          const target = isGroup ? message?.group_id : message?.target_id;
+          verified = String(message?.message_id) === String(messageId) && message?.message_type === kind &&
+            String(target) === contact && String(message?.user_id) === selfId &&
+            Array.isArray(message.message) && message.message.some((item) => item?.type === segment.type);
+        } catch {}
+      }
+      signal.throwIfAborted();
+      if (audio) {
+        onEvent({ type: verified ? 'voiceVerified' : 'voiceUnverified', kind, contact });
+        return { verified, messageId };
+      }
+      onEvent({ type: verified ? 'textVerified' : 'textUnverified', kind, contact,
+        deliveryStatus: verified ? 'verified' : 'accepted', ...receipt });
+      return { accepted: true, verified, ...receipt };
     } });
   await handle.resumeExtractions();
   const socket = new WebSocket(ws, { headers: auth(wsToken) });
-  const abort = () => socket.close(1000, 'Stopped');
-  signal?.addEventListener('abort', abort, { once: true });
-  if (signal?.aborted) abort();
-  socket.addEventListener('open', () => { onEvent({ type: 'connected' }); console.log('OneBot 已连接。' + (send ? '已开启白名单回复。' : '仅预览回复。')); });
+  let shutdown;
+  const close = () => {
+    shutdown ??= handle.close();
+    sessionController.abort();
+    return shutdown;
+  };
+  const abort = () => {
+    // Cancel bridge work now; the socket close handshake can finish later.
+    close().catch(() => {});
+    socket.close(1000, 'Stopped');
+  };
+  stopSignal?.addEventListener('abort', abort, { once: true });
+  if (stopSignal?.aborted) abort();
+  let startup;
   socket.addEventListener('message', async ({ data }) => {
     try {
+      await startup;
       if (typeof data === 'string') await handle(JSON.parse(data));
     } catch (error) {
+      if (signal.aborted) return;
       onEvent({ type: 'error', message: error.message });
       console.error('处理失败：' + error.message);
     }
   });
   try { await new Promise((resolve, reject) => {
-    socket.addEventListener('error', () => signal?.aborted ? resolve() : reject(new Error('OneBot WebSocket 连接失败。')), { once: true });
+    socket.addEventListener('open', () => {
+      startup = (async () => {
+        await onReady?.();
+        onEvent({ type: 'connected' });
+        console.log('OneBot 已连接。' + (send ? '已开启白名单回复。' : '仅预览回复。'));
+      })();
+      void startup.catch(reject);
+    }, { once: true });
+    socket.addEventListener('error', () => stopSignal?.aborted ? resolve() : reject(new Error('OneBot WebSocket 连接失败。')), { once: true });
     socket.addEventListener('close', ({ code }) => {
-      if (code === 1000 || signal?.aborted) resolve();
+      if (code === 1000 || stopSignal?.aborted) resolve();
       else reject(new Error('OneBot WebSocket 已断开（' + code + '）。'));
     }, { once: true });
-  }); } finally { signal?.removeEventListener('abort', abort); await handle.close(); }
+  }); } finally {
+    stopSignal?.removeEventListener('abort', abort);
+    if (socket.readyState < WebSocket.CLOSING) socket.close(1000, 'Stopped');
+    await close();
+  }
 }

@@ -21,6 +21,13 @@ import { readDiary, appendDiary, replaceDiaryToday, deleteDiaryToday, composeDia
 import { importSongRecording } from './qq-song.mjs';
 import { join } from 'node:path';
 import { voiceCache } from './voice-cache.mjs';
+import plugin from '../.codex-plugin/plugin.json' with { type: 'json' };
+
+const unmanagedUpdate = Object.freeze({
+  managed: false, installed: plugin.version, available: null, checked: false, auto: false, busy: false,
+  error: null, pending: null, rollback: null,
+  reason: '此启动方式仅显示版本。请使用独立安装启动器管理更新。',
+});
 
 const ASSETS = new Map([
   ['/avatar.jpg', ['avatar.jpg', 'image/jpeg']],
@@ -31,6 +38,7 @@ const ASSETS = new Map([
   ['/panel.js', ['panel.js', 'text/javascript; charset=utf-8']],
   ['/memory-cloud.js', ['memory-cloud.js', 'text/javascript; charset=utf-8']],
   ['/qq.js', ['qq.js', 'text/javascript; charset=utf-8']],
+  ['/update.js', ['update.js', 'text/javascript; charset=utf-8']],
 ]);
 
 function reply(res, status, body, type) {
@@ -87,7 +95,7 @@ function memoryBridgeState(scope, bridge) {
   return 'enabled';
 }
 
-export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT || 0), maintainVoiceCache = false, memoryGenerate } = {}) {
+export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT || 0), maintainVoiceCache = false, memoryGenerate, updates, onReady } = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('控制台端口无效。');
   const key = randomBytes(24).toString('base64url');
   const qq = createQQManager();
@@ -111,6 +119,9 @@ export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT
       if (!path.startsWith('/api/')) return json(res, 404, { error: '页面不存在。' });
       if (!hasKey(req, key)) return json(res, 401, { error: '请从终端里的完整控制台地址重新打开。' });
 
+      if (method === 'GET' && path === '/api/update') {
+        return json(res, 200, updates ? await updates.status() : unmanagedUpdate);
+      }
       if (method === 'GET' && path === '/api/overview') {
         return json(res, 200, { ...await listCharacters(), budget: await readBudget(), quotaPolicy: await readQuotaPolicy(), languages: LANGUAGES, packs: VOICE_PACKS });
       }
@@ -191,7 +202,13 @@ export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT
       if (method !== 'POST') return json(res, 404, { error: '操作不存在。' });
       const limit = path === '/api/qq/faces/save' ? 350_000 : path.startsWith('/api/character/') ? 65_536 : 8_192;
       const data = await body(req, limit);
+      if (['/api/update/check', '/api/update/stage', '/api/update/auto'].includes(path) && !updates) {
+        return json(res, 409, { error: unmanagedUpdate.reason });
+      }
       switch (path) {
+        case '/api/update/check': return json(res, 200, await updates.check());
+        case '/api/update/stage': return json(res, 200, await updates.stage(data?.version));
+        case '/api/update/auto': return json(res, 200, await updates.setAuto(data?.enabled));
         case '/api/snowluma/start': return json(res, 200, await snowluma.start());
         case '/api/snowluma/stop': return json(res, 200, await snowluma.stop());
         case '/api/storage/choose': return json(res, 200, await chooseStorageFolder());
@@ -325,14 +342,24 @@ export async function startPanel({ port = Number(process.env.SURFCORE_PANEL_PORT
       resolve();
     });
   });
+  try {
+    await onReady?.();
+  } catch (error) {
+    const closed = new Promise((resolve) => server.close(resolve));
+    server.closeAllConnections();
+    await closed;
+    throw error;
+  }
   let cacheTimer;
   if (maintainVoiceCache) {
     void voiceCache.check();
     cacheTimer = setInterval(() => void voiceCache.check(), 60_000);
     cacheTimer.unref();
   }
+  updates?.start();
   return { url: origin + '/#access=' + key, close: async () => {
     clearInterval(cacheTimer);
+    await updates?.close();
     await qq.stop();
     await snowluma.stop();
     await Promise.all(['local', 'cloud', 'breeze'].map(stopPack));

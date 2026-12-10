@@ -7,7 +7,7 @@ import { asrRoot, ffmpegBinary } from './local-installation.mjs';
 
 const run = promisify(execFile);
 
-export async function recognizeSpeech(bytes, { kind = 'audio', ffmpeg = ffmpegBinary(),
+export async function recognizeSpeech(bytes, { kind = 'audio', ffmpeg = ffmpegBinary(), signal,
   cli = process.env.SURFCORE_WHISPER_CLI || join(asrRoot(), 'bin', 'Release', 'whisper-cli.exe'),
   model = process.env.SURFCORE_WHISPER_MODEL || join(asrRoot(), 'ggml-base.bin') } = {}) {
   if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > 30 * 1024 * 1024) return { error: '音频无效或过大' };
@@ -15,18 +15,18 @@ export async function recognizeSpeech(bytes, { kind = 'audio', ffmpeg = ffmpegBi
   const directory = await mkdtemp(join(tmpdir(), 'surfcore-asr-'));
   try {
     const input = join(directory, 'input'), wav = join(directory, 'audio.wav'), output = join(directory, 'transcript');
-    await writeFile(input, bytes, { mode: 0o600 });
+    await writeFile(input, bytes, { mode: 0o600, signal });
     const format = kind === 'video' ? 'mov,matroska,avi,flv,mpegts' : 'wav,mp3,ogg,flac';
     await run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-format_whitelist', format, '-protocol_whitelist', 'file,pipe', '-i', input,
       '-vn', '-t', '180', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-y', wav],
-    { timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true });
+    { timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true, signal });
     const volume = await run(ffmpeg, ['-hide_banner', '-nostats', '-i', wav, '-af', 'volumedetect', '-f', 'null', '-'],
-      { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true });
+      { timeout: 15_000, maxBuffer: 1024 * 1024, windowsHide: true, signal });
     const peak = /max_volume:\s*(-?\d+(?:\.\d+)?|-inf) dB/.exec(volume.stderr)?.[1];
     if (peak === undefined || peak === '-inf' || Number(peak) <= -50) return { error: '未检测到可识别声音' };
     await run(cli, ['-m', model, '-f', wav, '-l', 'auto', '-ng', '-nt', '-otxt', '-of', output],
-      { timeout: 180_000, maxBuffer: 1024 * 1024, windowsHide: true });
-    const text = (await readFile(output + '.txt', 'utf8')).trim().slice(0, 2000);
+      { timeout: 180_000, maxBuffer: 1024 * 1024, windowsHide: true, signal });
+    const text = (await readFile(output + '.txt', { encoding: 'utf8', signal })).trim().slice(0, 2000);
     return text ? { text } : { error: '未识别到语音' };
   } catch { return { error: '本地语音识别不可用或未识别到语音' }; }
   finally { await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
