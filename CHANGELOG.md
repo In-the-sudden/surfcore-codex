@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.11] - 2026-12-19
+
+### Changed
+
+- Codex 技能列表新增「启动 SurfCore 控制台」，复用现有的 `open_surfcore_panel`。「SurfCore 角色陪伴」保留角色管理、对话和记忆功能。
+
 ## [0.1.10.1] - 2026-12-10
 
 ### Added

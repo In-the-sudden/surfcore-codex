@@ -1,4 +1,4 @@
-# SurfCore for Codex 0.1.10.1
+# SurfCore for Codex 0.1.11
 
 <img src="plugin/assets/icon.jpg" alt="SurfCore for Codex" width="72" />
 
@@ -47,7 +47,12 @@ codex plugin marketplace add .
 codex plugin add surfcore-codex@surfcore-local
 ```
 
-也可以从桌面端的插件目录选择 **SurfCore Local**，安装 **SurfCore for Codex**。在新对话里可以说：
+也可以从桌面端的插件目录选择 **SurfCore Local**，安装 **SurfCore for Codex**。在新对话的技能列表中搜索 `SurfCore`，可分别选择以下入口。
+
+- **启动 SurfCore 控制台**（`open-console`）在默认浏览器中打开本机控制台。也可以直接说「打开 SurfCore 控制台」。
+- **SurfCore 角色陪伴**（`role-companion`）用于查看、创建和切换角色、与角色聊天，以及保存你指定的记忆。
+
+使用角色陪伴时可以这样说：
 
 - 用 SurfCore 列出角色，然后切到明。
 - 新建角色「白露」，ID 用 `bailu`。人设卡如下……

@@ -3,7 +3,14 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isRuntimePath, MAX_FILES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, readPackage } from './release.mjs';
 
-const directories = new Set(['.codex-plugin', 'assets', 'characters', 'panel', 'skills', 'skills/role-companion', 'src']);
+const directories = new Set([
+  '.codex-plugin', 'assets', 'characters', 'panel', 'src', 'skills',
+  'skills/open-console', 'skills/open-console/agents', 'skills/role-companion', 'skills/role-companion/agents',
+]);
+// Codex reads these from the marketplace plugin. Standalone protocol 2 only accepts the original skill file.
+const codexOnlyFiles = new Set([
+  'skills/open-console/SKILL.md', 'skills/open-console/agents/openai.yaml', 'skills/role-companion/agents/openai.yaml',
+]);
 
 export async function assertDirectory(path) {
   const info = await lstat(path);
@@ -35,6 +42,7 @@ export async function bundleRuntime(source) {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const path = prefix + entry.name;
       const file = join(directory, entry.name);
+      if (entry.isFile() && codexOnlyFiles.has(path)) continue;
       if (entry.isDirectory() && (directories.has(path) || isRuntimePath(path + '/persona.md'))) {
         await assertDirectory(file);
         await collect(file, path + '/');

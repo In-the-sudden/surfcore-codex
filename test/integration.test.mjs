@@ -1,9 +1,27 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import plugin from '../plugin/.codex-plugin/plugin.json' with { type: 'json' };
+
+test('Codex exposes separate SurfCore console and role skills with disjoint MCP tools', async () => {
+  const root = new URL(plugin.skills, new URL('../plugin/', import.meta.url));
+  const roleTools = ['list_characters', 'activate_character', 'create_character', 'get_character_context', 'remember'];
+  for (const [name, title, tools] of [
+    ['open-console', '启动 SurfCore 控制台', ['open_surfcore_panel']],
+    ['role-companion', 'SurfCore 角色陪伴', roleTools],
+  ]) {
+    const skill = await readFile(new URL(name + '/SKILL.md', root), 'utf8');
+    const ui = await readFile(new URL(name + '/agents/openai.yaml', root), 'utf8');
+    assert.ok(skill.startsWith('---\nname: ' + name + '\n'));
+    assert.ok(ui.includes('display_name: "' + title + '"'));
+    for (const tool of ['open_surfcore_panel', ...roleTools]) {
+      assert.equal(skill.includes(tool), tools.includes(tool), name + ' / ' + tool);
+    }
+  }
+});
 
 test('role isolation, local sharing, time filtering, and duplicate/unauthorized OneBot events', async () => {
   const data = await mkdtemp(join(tmpdir(), 'surfcore-test-'));

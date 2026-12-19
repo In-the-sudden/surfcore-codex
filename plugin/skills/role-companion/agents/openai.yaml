@@ -1,0 +1,3 @@
+interface:
+  display_name: "SurfCore 角色陪伴"
+  short_description: "查看、创建和切换 SurfCore 角色，和角色聊天并保存指定记忆。"
