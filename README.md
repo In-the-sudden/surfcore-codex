@@ -170,6 +170,12 @@ node plugin/src/cli.mjs qq --send
 
 运行 `node --test test/*.test.mjs`。FFmpeg 用例需要 PATH 上的 FFmpeg 或 `SURFCORE_FFMPEG`。可用 `SURFCORE_TEST_PYTHON` 指向已安装音频测试依赖的 Python，以运行混音用例。运行 `python -B test/qq-song-timing-audio.test.py` 可验证时间轴分析。
 
+## 许可
+
+本仓库维护者拥有授权权利的原创贡献采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，限制范围为该协议所定义的 Anthropic 及其关联方（含 Claude 相关服务）；不采用 MITNC-1.1 的扩展条件。上游 SurfCore 的 MIT 许可及其他第三方材料的原有许可不受影响，详见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) 及对应许可声明。此前已授予的许可权利不因本声明而被追溯撤销。
+
+本项目为源码公开（source-available），MITNC-1.0 并非 OSI 认可的标准开源许可证。独立的第三方仍可按协议为自身目的使用其选择的工具。
+
 ## 鸣谢
 
 角色包设计参考 [Mieksido/surfcore](https://github.com/Mieksido/surfcore)。[上游 MIT 声明](THIRD-PARTY-NOTICES.txt) 随代码保留。SnowLuma、语音引擎及模型在各自项目获取，其许可各自适用。
